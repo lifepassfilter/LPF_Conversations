@@ -64,8 +64,6 @@ Download the archive for your system from the latest release: https://github.com
 
 **Coming from LPF Dialogue (v0.6.0 or earlier)**: delete the old `LPF Dialogue.vst3` (and `LPF Dialogue.component` on Mac), then re-scan. Projects that used it open with Conversations and keep their settings: only the name changed.
 
-**Linux**: copy `Conversations.vst3` to `~/.vst3`.
-
 ## Settings (parameter names in the host)
 
 | Setting | Effect |
@@ -145,7 +143,7 @@ ctest --test-dir build -C Release
 
 JUCE 8 is downloaded automatically (or use `-DLPFD_JUCE_DIR=/path/to/JUCE`). On Mac the build is universal (Apple Silicon and Intel). The plugins end up in `build/LPFConversations_artefacts/Release/`.
 
-The GitHub Actions workflow (`.github/workflows/build.yml`) builds for macOS, Windows and Linux and runs the tests. On every push to main it publishes (or updates) the release `v<version>`, with the version number read from `CMakeLists.txt` (`project(LPFConversations VERSION …)`): to ship a new version, bump that number. The binaries are not signed (see "Install").
+The GitHub Actions workflow (`.github/workflows/build.yml`) builds for macOS, Windows and Linux and runs the tests; releases contain the macOS and Windows builds only (the Linux build is used for testing). On every push to main it publishes (or updates) the release `v<version>`, with the version number read from `CMakeLists.txt` (`project(LPFConversations VERSION …)`): to ship a new version, bump that number. The binaries are not signed (see "Install").
 
 Extra fuzzing: `LPFD_FUZZ_SEEDS=40 ./build/lpfd_tests` runs the fuzz test with 40 random seeds.
 
