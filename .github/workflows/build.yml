@@ -26,7 +26,7 @@ jobs:
             name: Windows
           - os: ubuntu-22.04
             name: Linux
-            publish: false   # built and tested only, not released
+            # Linux: built and tested only, not released
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -48,7 +48,7 @@ jobs:
         run: ctest --test-dir build -C Release --output-on-failure
 
       - name: Package
-        if: matrix.publish != false
+        if: matrix.name != 'Linux'
         shell: bash
         run: |
           set -e
@@ -67,7 +67,7 @@ jobs:
           if [ "$RUNNER_OS" = "Windows" ]; then 7z a "$OUT.zip" "$OUT" > /dev/null; else zip -qry "$OUT.zip" "$OUT"; fi
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        if: matrix.publish != false
+        if: matrix.name != 'Linux'
         with:
           name: LPF-Conversations-${{ matrix.name }}
           path: LPF-Conversations-${{ matrix.name }}.zip
