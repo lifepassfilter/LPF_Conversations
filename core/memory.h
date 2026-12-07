@@ -16,6 +16,9 @@ struct MemEvent {
     int8_t ioiClass = 0;  // log2 rhythmic class (half-octave steps around 1/8 s)
     int64_t time = 0;     // sample time of the attack
     bool midi = false;    // from MIDI input
+    bool glide = false;   // reached without a new attack (slide, glide, legato on the voice)
+    int8_t chordRoot = -1;     // the chord heard while it sounded (-1 = none)
+    uint16_t chordMask = 0;
 };
 
 inline int8_t ioiClassOf(float ioi) {

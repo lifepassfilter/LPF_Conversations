@@ -170,6 +170,13 @@ void Analyzer::chromaAnalysis() {
         chordC_[i] = aChord_ * chordC_[i] + v;
         keyC_[i] = aKey_ * keyC_[i] + v;
     }
+    if (w > 0.f) {
+        float mx = 0.f;
+        for (int i = 0; i < 12; ++i) mx = std::max(mx, fr[i]);
+        int n = 0;
+        for (int i = 0; i < 12; ++i) n += fr[i] > 0.3f * mx;
+        poly_ = 0.8f * poly_ + 0.2f * (float)n;
+    }
     chordW_ = aChord_ * chordW_ + w;
     keyW_ = aKey_ * keyW_ + w;
 }
@@ -307,18 +314,33 @@ void Analyzer::onsetAnalysis(int64_t frameEnd, bool& onset) {
     prevFlux_ = flux;
 }
 
-void Analyzer::pitchAnalysis(float& midi, float& conf) {
+void Analyzer::pitchAnalysis(float& midi, float& conf, float combTau, float* energy, float combTau2) {
     const int W = wEff_;
     const int L = W + tauMax_ + 1;        // samples used, newest first
     const int F = yinFftN_;
+    auto at = [this](float back) {                     // fractional delay, newest = 1
+        const int b = (int)back;
+        const float f = back - (float)b;
+        return (1.f - f) * sampleAt(b) + f * sampleAt(b + 1);
+    };
     for (int i = 0; i < F; ++i) {
-        float v = i < L ? sampleAt(i + 1) : 0.f;
+        float v = 0.f;
+        if (i < L) {
+            const float b = (float)(i + 1);
+            v = sampleAt(i + 1);
+            if (combTau > 0.f) v -= at(b + combTau);
+            if (combTau2 > 0.f) {
+                v -= at(b + combTau2);
+                if (combTau > 0.f) v += at(b + combTau + combTau2);
+            }
+        }
         xre_[i] = v; xim_[i] = 0.f;
         yre_[i] = i < W ? v : 0.f; yim_[i] = 0.f;
     }
     cumSq_[0] = 0.f;
     for (int i = 0; i < L; ++i) cumSq_[i + 1] = cumSq_[i] + xre_[i] * xre_[i];
     const float e1 = cumSq_[W];
+    if (energy) *energy = e1;
     if (e1 < 1e-7f * W) { midi = 0.f; conf = 0.f; return; }
 
     yinFft_.transform(xre_.data(), xim_.data());
@@ -343,8 +365,16 @@ void Analyzer::pitchAnalysis(float& midi, float& conf) {
         dprime_[tau] = running > 0.f ? d * tau / running : 1.f;
     }
 
-    const float thr = 0.12f;
-    int best = -1;
+    // The period is the first dip that is (nearly) as deep as the deepest one. A fixed threshold
+    // alone picks twice the period (an octave below) whenever the true dip is a little shallow:
+    // attacks, a previous note still ringing, a vowel fading out.
+    float mn = 2.f;
+    int deepest = -1;
+    for (int tau = tauMin_; tau <= tauMax_; ++tau)
+        if (dprime_[tau] < mn) { mn = dprime_[tau]; deepest = tau; }
+    if (deepest < 0) { midi = 0.f; conf = 0.f; return; }
+    const float thr = std::max(0.12f, mn + 0.1f);
+    int best = deepest;
     for (int tau = tauMin_; tau <= tauMax_; ++tau) {
         if (dprime_[tau] < thr) {
             while (tau + 1 <= tauMax_ && dprime_[tau + 1] < dprime_[tau]) ++tau;
@@ -352,12 +382,6 @@ void Analyzer::pitchAnalysis(float& midi, float& conf) {
             break;
         }
     }
-    if (best < 0) {
-        float mn = 2.f;
-        for (int tau = tauMin_; tau <= tauMax_; ++tau)
-            if (dprime_[tau] < mn) { mn = dprime_[tau]; best = tau; }
-    }
-    if (best < 0) { midi = 0.f; conf = 0.f; return; }
 
     float t = (float)best;
     if (best > tauMin_ && best < tauMax_) {
@@ -370,7 +394,20 @@ void Analyzer::pitchAnalysis(float& midi, float& conf) {
 }
 
 void Analyzer::startPending(int64_t t) {
+    // the note before, if it was pitched and is probably still ringing
+    combTau_ = combTau2_ = 0.f;
+    const float room = (float)ring_.size() - (float)(wEff_ + tauMax_ + 8);
+    if (notePitched_ && noteState_ != Pending && t - lastActive_ < (int64_t)(0.05 * sr_) && notePitch_ > 0.f) {
+        const float tau = (float)(sr_ / (440.0 * std::pow(2.0, (notePitch_ - 69.0) / 12.0)));
+        if (tau < room * 0.5f) combTau_ = tau;
+        // and the one before, if it started less than a second ago (it may still ring too)
+        if (prevPitch_ > 0.f && t - prevStart_ < (int64_t)(1.0 * sr_) && std::fabs(prevPitch_ - notePitch_) > 0.5f) {
+            const float tau2 = (float)(sr_ / (440.0 * std::pow(2.0, (prevPitch_ - 69.0) / 12.0)));
+            if (tau2 < room * 0.5f) combTau2_ = tau2;
+        }
+    }
     noteState_ = Pending;
+    pendLegato_ = false;
     pendStart_ = t;
     pendPeakDb_ = levelDb_;
     pendCount_ = 0;
@@ -388,6 +425,8 @@ void Analyzer::commitPending(int64_t now, bool pitched, float pitch) {
     e.centroidHz = pendSpecCount_ ? pendCentroidSum_ / pendSpecCount_ : centroid_;
     e.flatness = pendSpecCount_ ? pendFlatSum_ / pendSpecCount_ : flatness_;
     e.pitched = pitched;
+    e.legato = pendLegato_;
+    pendLegato_ = false;
     if (pitched) e.pitch = pitch;
     else {
         // brightness -> pitch: 100 Hz .. 10 kHz spread over MIDI 24 .. 108
@@ -395,9 +434,11 @@ void Analyzer::commitPending(int64_t now, bool pitched, float pitch) {
         e.pitch = std::clamp(24.f + 84.f * x, 24.f, 108.f);
     }
     push(e);
+    if (notePitched_ && notePitch_ > 0.f) { prevPitch_ = notePitch_; prevStart_ = noteStart_; }
     noteState_ = Active;
     notePitch_ = e.pitch;
     notePitched_ = pitched;
+    noteStart_ = e.time;
     notePeakDb_ = pendPeakDb_;
     deviateCount_ = 0;
 }
@@ -436,7 +477,15 @@ void Analyzer::analyseFrame(int64_t frameEnd) {
     // while a new note waits for its pitch, look every hop: the answer comes sooner
     if (++hopIndex_ >= pitchEveryEff_ || noteState_ == Pending) {
         hopIndex_ = 0;
-        pitchAnalysis(f0, conf);
+        float eRaw = 0.f;
+        pitchAnalysis(f0, conf, 0.f, &eRaw);
+        // a new note while the previous one still rings: listen with the old one removed
+        if (noteState_ == Pending && combTau_ > 0.f) {
+            float f1 = 0.f, c1 = 0.f, eComb = 0.f;
+            pitchAnalysis(f1, c1, combTau_, &eComb, combTau2_);
+            // (re-plucking the same note leaves almost nothing once combed: keep the raw pitch)
+            if (eComb > 0.08f * eRaw && c1 > 0.8f && (c1 > conf + 0.03f || conf < 0.8f)) { f0 = f1; conf = c1; }
+        }
         havePitch = true;
         if (++chromaCount_ >= 4) { chromaCount_ = 0; chromaAnalysis(); }
         lastF0Midi_ = f0; lastConf_ = conf;
@@ -487,12 +536,18 @@ void Analyzer::analyseFrame(int64_t frameEnd) {
             return;
         }
         // legato: a stable new pitch without a new attack
-        if (notePitched_ && confident) {
+        // Instrument mode is stricter: the new pitch must hold still (not a glide passing
+        // through, not vibrato), be clearly periodic, and not be a sub-octave artefact of two
+        // notes ringing together (a real legato drop of more than an octave is rare).
+        const float stillTol = modeBright_ ? 0.5f : 0.3f;
+        const bool clearEnough = modeBright_ || (lastConf_ >= 0.9f && f0 > notePitch_ - 11.5f);
+        if (notePitched_ && confident && clearEnough) {
             if (std::fabs(f0 - notePitch_) > legatoSemis_) {
-                if (deviateCount_ > 0 && std::fabs(f0 - deviatePitch_) < 0.5f) {
+                if (deviateCount_ > 0 && std::fabs(f0 - deviatePitch_) < stillTol) {
                     if (++deviateCount_ >= legatoFrames_) {
                         endNote(deviateStart_);
                         startPending(deviateStart_);
+                        pendLegato_ = true;
                         pendPeakDb_ = levelDb_;
                         commitPending(frameEnd, true, f0);
                     }

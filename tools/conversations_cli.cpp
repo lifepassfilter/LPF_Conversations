@@ -264,6 +264,9 @@ int main(int argc, char** argv) {
         else if (k == "--scaleroot") p.scaleRoot = (int)v;
         else if (k == "--scaletype") p.scaleType = (int)v;
         else if (k == "--groove") p.groove = (float)v;
+        else if (k == "--phrases") p.phrases = v > 0.5;
+        else if (k == "--chords") p.chords = (float)v;
+        else if (k == "--arpeggio") p.arpeggio = (float)v;
         else if (k == "--sustain") p.sustain = (float)v;
         else if (k == "--bend") p.bend = (float)v;
         else if (k == "--bendrange") p.bendRange = (int)v;

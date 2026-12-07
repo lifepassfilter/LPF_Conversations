@@ -51,6 +51,13 @@ struct Params {
     float sustain = 0.5f;       // chance that an answer note is held as long as you hold yours
     float bend = 0.f;           // 0 = ignores your bends/vibrato .. 1 = follows them (pitch bend)
     int bendRange = 2;          // synth's pitch bend range, semitones
+    // how it builds its answers: true = phrases (a motif of yours, developed, with your articulation,
+    // your rubato and an ending), false = note-by-note recombination of its memory (before v0.8)
+    bool phrases = true;
+    // 0 = one voice .. 1 = chords: a second voice, a held bass note, voicings when you play chords
+    float chords = 0.f;
+    // how its chords are played: 0 = struck or strummed together .. 1 = broken (arpeggio) over the chord
+    float arpeggio = 0.f;
 };
 
 // What the engine thinks you are playing in.
@@ -151,12 +158,14 @@ struct GenNote {
     float dur = 0.2f;
     int pitch = 60;
     int velocity = 90;
+    bool glide = false;    // slides into this note from the previous one (pitch bend)
+    bool harmony = false;  // an added voice (chord note, held bass), not the melody
 };
 
 class Engine {
 public:
     static constexpr int kMemCapacity = 4096;
-    static constexpr int kMaxAnswer = 32;
+    static constexpr int kMaxAnswer = 64;
     static constexpr int kPool = 512;
 
     void prepare(double sampleRate);
@@ -199,6 +208,9 @@ public:
     static constexpr float kPlayAlongZone = 0.03f;
     bool playingAlong() const { return grooveActive() && p_.patience < kPlayAlongZone; }
     float lastAttackDb() const { return lastAttackDb_; }   // audio: level of your last attack
+    // its own notes heard coming back (MIDI loop, or its synth reaching the mic): count, last time
+    uint32_t selfHeardCount() const { return selfHeard_; }
+    double secondsSinceSelfHeard() const { return (double)(now_ - lastSelfHeard_) / sr_; }
 
     // Exposed for tests: generate an answer from the current memory.
     int generate(int n, GenNote* out, int capacity);
@@ -210,6 +222,7 @@ private:
         uint8_t pitch = 0, vel = 0;
         bool on = false, used = false;
         bool tied = false;          // note-off waiting for you to let go of your note
+        int16_t bend = -1;          // >= 0: a pitch bend message (value), not a note
         int64_t onTime = 0, plannedOff = 0;
     };
 
@@ -231,6 +244,9 @@ private:
     float answerVel(float imitated, float followed, float mean, float accent);
     float playerMeanVel() const;
     int generateGroove(int64_t t, int heard, GenNote* out, int cap);
+    int generatePhrase(int heard, GenNote* out, int cap);
+    int generateChordPhrase(int callN, GenNote* out, int cap);
+    void noteChordOfLastEvent();
     void playAlongBeat(int64_t beat, int64_t now);
     void timelinePush(int64_t t, uint8_t kind, int pitch, int vel);
     float rndSigned() { return rnd() * 2.f - 1.f; }
@@ -263,6 +279,9 @@ private:
     float midiBendSemis_ = 0.f;
     float bendSmooth_ = 0.f;
     int lastBendOut_ = 8192;
+    int64_t glideUntil_ = -1;      // its own glides own the pitch bend until then
+    float polyHeard_ = 1.f;        // how many notes you play together (smoothed)
+    int lastStrike_ = 0;           // MIDI: notes struck together in your last attack
     float lastAttackDb_ = -120.f;
     // rhythm
     PulseTracker pulse_;
@@ -278,6 +297,10 @@ private:
     int heldCount_ = 0;
     bool echoHeld_[128] = {};
     int64_t lastEmitOn_[128] = {};
+    uint8_t lastEmitVel_[128] = {};
+    uint32_t selfHeard_ = 0;
+    bool selfStart_ = false;           // its own notes that came back to its input
+    int64_t lastSelfHeard_ = -1000000000;
     int64_t midiLastActive_ = -1000000;
     int64_t lastMidiStart_ = -1000000;
     int lastMidiEventPitch_ = -1;

@@ -1,3 +1,4 @@
+#include <cstdio>
 #include "engine.h"
 #include <algorithm>
 #include <climits>
@@ -36,6 +37,8 @@ void Engine::reset() {
     velLo_ = velHi_ = -1.f;
     midiBendSemis_ = 0.f; bendSmooth_ = 0.f; lastBendOut_ = 8192;
     lastAttackDb_ = -120.f;
+    glideUntil_ = -1; polyHeard_ = 1.f; lastStrike_ = 0;
+    selfStart_ = false;
     pulse_.reset();
     onsets_.clear();
     lastPlayAlongBeat_ = -1000000000;
@@ -316,7 +319,11 @@ int Engine::snapToMask(int p, uint16_t mask, int dir) {
 // An invented note near `prev`: a chord tone (leap) or a scale step.
 int Engine::randomTone(int prev, bool chordTone) {
     const uint16_t sm = p_.scaleMode == 1 ? (uint16_t)0xFFF : answerScaleMask();
-    const uint16_t mask = chordTone && harmony_.chordMask && p_.scaleMode == 0 ? harmony_.chordMask : sm;
+    uint16_t mask = sm;
+    if (chordTone && harmony_.chordMask && p_.scaleMode == 0) {
+        const uint16_t both = sm ? (uint16_t)(harmony_.chordMask & sm) : harmony_.chordMask;   // chord tones in the scale
+        if (both) mask = both;
+    }
     if (!mask) return prev;
     int cand[16];
     int nc = 0;
@@ -488,6 +495,7 @@ void Engine::schedule(int64_t t, uint32_t id, int pitch, int vel, bool on, bool 
             s.used = true; s.time = t; s.id = id;
             s.pitch = (uint8_t)pitch; s.vel = (uint8_t)vel; s.on = on;
             s.tied = tied; s.onTime = onTime; s.plannedOff = plannedOff;
+            s.bend = -1;
             return;
         }
     }
@@ -698,6 +706,465 @@ void Engine::playAlongBeat(int64_t beat, int64_t now) {
     }
 }
 
+// the chord heard while your last note (or strum) sounded, kept with it
+void Engine::noteChordOfLastEvent() {
+    if (onsets_.empty()) return;
+    MemEvent& last = onsets_.last();
+    if (last.chordRoot >= 0) return;
+    updateHarmony();
+    if (harmony_.chordRoot >= 0 && harmony_.chordConfidence > 0.3f) {
+        last.chordRoot = (int8_t)harmony_.chordRoot;
+        last.chordMask = harmony_.chordMask;
+    }
+}
+
+// ---------------------------------------------------------------- phrases
+// How a musician answers: it takes a motif (from what you just played, or a similar idea it
+// remembers), develops it (repeats, moves it along the scale, turns it upside down, stretches its
+// rhythm), and ends the phrase somewhere stable, with a longer last note. Articulation (legato or
+// detached), rubato and dynamics come from your own phrase, shaped over the whole phrase rather
+// than jittered note by note.
+namespace {
+struct PNote { float pitch; float ioi; float dur; float vel; bool pitched; bool glide = false; };
+
+// scale degrees: position of a pitch among the notes of `mask` (chromatic if mask is 0)
+int toDeg(int p, uint16_t mask) {
+    if (!mask) return p;
+    int n = 0;
+    for (int i = 0; i < 12; ++i) n += mask >> i & 1;
+    const int oct = (int)std::floor(p / 12.0);
+    int pc = p - oct * 12, idx = 0, best = 99, bestIdx = 0;
+    for (int i = 0; i < 12; ++i)
+        if (mask >> i & 1) {
+            if (std::abs(i - pc) < best) { best = std::abs(i - pc); bestIdx = idx; }
+            ++idx;
+        }
+    return oct * n + bestIdx;
+}
+int fromDeg(int d, uint16_t mask) {
+    if (!mask) return d;
+    int n = 0;
+    int pcs[12];
+    for (int i = 0; i < 12; ++i) if (mask >> i & 1) pcs[n++] = i;
+    const int oct = (int)std::floor((double)d / n);
+    return oct * 12 + pcs[d - oct * n];
+}
+float median(float* v, int n) {
+    if (n <= 0) return 0.f;
+    std::sort(v, v + n);
+    return n % 2 ? v[n / 2] : 0.5f * (v[n / 2 - 1] + v[n / 2]);
+}
+} // namespace
+
+int Engine::generatePhrase(int heard, GenNote* out, int cap) {
+    constexpr int kMax = 32;
+    if (onsets_.size() < 2) return generate(std::max(1, heard), out, cap);
+    noteChordOfLastEvent();
+    updateHarmony();
+    {
+        // you play chords (strummed: heard as sounds without a clear single pitch): answer chords
+        const int n = (int)std::min<int64_t>(std::clamp(heard, 2, 32), onsets_.size());
+        int withChord = 0, pitchedN = 0;
+        for (int i = 0; i < n; ++i) {
+            const MemEvent& e = onsets_.at(onsets_.count() - n + i);
+            withChord += e.chordRoot >= 0; pitchedN += e.pitched;
+        }
+        if (polyHeard_ >= 2.2f && withChord * 2 >= n && pitchedN * 2 < n) return generateChordPhrase(n, out, cap);
+    }
+    const uint16_t realMask = answerScaleMask();
+    uint16_t mask = realMask;
+    // only a few notes heard so far (D, E, F...): moving "one step" in such a scale would leap.
+    // Steps are taken in the 7-note scale that holds those notes (the closest major mode).
+    {
+        int n = 0;
+        for (int i = 0; i < 12; ++i) n += mask >> i & 1;
+        if (mask && n < 5) {
+            int bestR = 0, bestHit = -1;
+            for (int r = 0; r < 12; ++r) {
+                const uint16_t m7 = rotateMask(0xAB5, r);
+                int hit = 0;
+                for (int i = 0; i < 12; ++i) hit += (mask >> i & 1) && (m7 >> i & 1);
+                if (hit > bestHit || (hit == bestHit && harmony_.keyRoot == r)) { bestHit = hit; bestR = r; }
+            }
+            mask = rotateMask(0xAB5, bestR);
+        }
+    }
+    const float h = p_.humanize, dev = std::clamp(1.f - p_.fidelity + 0.3f * p_.randomness, 0.f, 1.f);
+
+    // --- the call: what you played since its last answer
+    const int callN = (int)std::min<int64_t>(std::clamp(heard, 2, kMax), onsets_.size());
+    PNote call[kMax];
+    for (int i = 0; i < callN; ++i) {
+        const MemEvent& e = onsets_.at(onsets_.count() - callN + i);
+        call[i] = {e.pitch, i ? std::min(e.ioi, 2.f) : 0.f, e.dur, e.velocity, e.pitched, i > 0 && e.glide};
+    }
+    // your articulation (sounding length / time to the next note), your pace, your last note
+    float ratios[kMax], iois[kMax];
+    int nr = 0, ni = 0;
+    for (int i = 1; i < callN; ++i) {
+        iois[ni++] = call[i].ioi;
+        if (call[i - 1].dur > 0.f && call[i].ioi > 0.02f) ratios[nr++] = std::min(call[i - 1].dur / call[i].ioi, 1.2f);
+    }
+    const float artic = nr ? std::clamp(median(ratios, nr), 0.15f, 1.05f) : 0.85f;
+    const float pace = ni ? std::clamp(median(iois, ni), 0.04f, 1.5f) : 0.25f;
+    const float lastLen = call[callN - 1].dur > 0.f ? call[callN - 1].dur : pace * 2.f;
+    int pitchedN = 0;
+    for (int i = 0; i < callN; ++i) pitchedN += call[i].pitched;
+    const bool tonal = pitchedN * 2 >= callN;
+
+    // --- the motif: your phrase (or a part of it), or, now and then, a related idea from memory
+    PNote motif[kMax];
+    int mN = 0;
+    if (callN > 1 && rnd() < dev * 0.4f && memory_.size() > callN + 8) {
+        // an older moment that started the same way (same first interval)
+        const int i1 = (int)std::lround(call[1].pitch - call[0].pitch);
+        const int64_t end = memory_.count() - callN - 1;
+        int64_t pick = -1;
+        int matches = 0;
+        for (int64_t s = memory_.first() + 1; s < end; ++s)
+            if (memory_.at(s).interval == i1 && ++matches && rnd() * matches < 1.f) pick = s - 1;
+        if (pick >= 0) {
+            const int want = std::clamp(callN, 3, 8);
+            for (int64_t s = pick; s < memory_.count() && mN < want; ++s) {
+                const MemEvent& e = memory_.at(s);
+                if (mN && e.ioi > 1.5f * pace + 0.4f) break;          // that idea ended there
+                motif[mN] = {e.pitch, mN ? e.ioi : 0.f, e.dur, e.velocity, e.pitched, mN > 0 && e.glide};
+                ++mN;
+            }
+            // keep it in your register: start where your phrase started
+            const float shift = std::round((call[0].pitch - motif[0].pitch) / 12.f) * 12.f;
+            for (int i = 0; i < mN; ++i) motif[i].pitch += shift;
+        }
+    }
+    if (mN < 2) {
+        mN = 0;
+        int from = 0, len = callN;
+        if (callN > 8) {                                       // a long phrase: its head or its tail
+            len = 4 + (int)(rnd() * 3.f);
+            from = rnd() < 0.5f ? 0 : callN - len;
+        }
+        for (int i = 0; i < len; ++i) motif[mN++] = call[from + i];
+        motif[0].ioi = 0.f;
+        motif[0].glide = false;
+    }
+
+    // --- develop it, segment after segment, up to the answer length
+    const int target = std::clamp((int)std::lround(callN * p_.length), 2, std::min(cap, kMax));
+    PNote ans[kMax];
+    int aN = 0;
+    auto degOf = [&](float p) { return toDeg((int)std::lround(p), mask); };
+    auto pitchOf = [&](int d) { return (float)fromDeg(d, mask); };
+    int step = rnd() < 0.5f ? 1 : -1;                          // direction of a sequence
+    int prevOp = -1;
+    bool firstSeg = true;
+    PNote seg[kMax];
+    int sN = 0;
+    while (aN < target) {
+        // which transformation: the more development, the further from your motif
+        int op;
+        const float r = rnd();
+        if (firstSeg) op = r < (1.f - dev) * 0.7f ? 0 : r < 0.75f ? 1 : r < 0.75f + 0.25f * (0.4f + p_.contrast) ? 2 : 3;
+        else op = r < 0.45f ? 1 : r < 0.7f ? 4 : r < 0.85f ? 2 : 3;
+        if (op == prevOp && op != 1) op = 1;
+        prevOp = op;
+        const PNote* src = firstSeg ? motif : seg;
+        int srcN = firstSeg ? mN : sN;
+        if (op == 4) {                                          // a fragment: the end of the last idea
+            const int fl = std::min(srcN, 2 + (int)(rnd() * 2.f));
+            src = src + (srcN - fl);
+            srcN = fl;
+        }
+        PNote nxt[kMax];
+        int nN = 0;
+        const int d0 = degOf(src[0].pitch);
+        const int shift = op == 0 ? 0 : (op == 1 || op == 4) ? step * (1 + (rnd() < dev * 0.5f ? 1 : 0)) : 0;
+        const float rhythm = op == 3 ? (rnd() < 0.5f ? 1.5f : 0.75f) : 1.f;
+        for (int i = 0; i < srcN && nN < kMax; ++i) {
+            PNote n = src[i];
+            if (n.pitched || !tonal) {
+                int d = degOf(n.pitch);
+                if (op == 2) d = 2 * d0 - d;                        // upside down, around its first note
+                d += shift;
+                n.pitch = mask ? pitchOf(d) : (float)d;
+            }
+            n.ioi *= rhythm;
+            // small variations of single notes
+            if (i > 0 && i < srcN - 1 && n.pitched && rnd() < dev * 0.12f) n.pitch = pitchOf(degOf(n.pitch) + (rnd() < 0.5f ? 1 : -1));
+            nxt[nN++] = n;
+        }
+        // a short breath between ideas, sometimes (a new idea starts with an attack)
+        if (!firstSeg && aN > 0) nxt[0].ioi = pace * (rnd() < 0.4f + 0.3f * h ? 1.6f + rnd() : 1.f);
+        if (nN > 0 && (!firstSeg || aN == 0)) nxt[0].glide = false;
+        for (int i = 0; i < nN && aN < target; ++i) ans[aN++] = nxt[i];
+        for (int i = 0; i < nN; ++i) seg[i] = nxt[i];
+        sN = nN;
+        firstSeg = false;
+    }
+
+#ifdef LPFD_PHRASE_DEBUG
+    std::printf("call:"); for (int i = 0; i < callN; ++i) std::printf(" %.1f", call[i].pitch);
+    std::printf(" | motif:"); for (int i = 0; i < mN; ++i) std::printf(" %.1f", motif[i].pitch);
+    std::printf(" | mask %03x | dev:", (unsigned)mask); for (int i = 0; i < aN; ++i) std::printf(" %.0f", ans[i].pitch); std::printf("\n");
+#endif
+    // --- the ending: a stable note (a chord tone, else the key's tonic triad), held
+    if (tonal && aN > 0) {
+        uint16_t stable = harmony_.chordMask;
+        if (!stable && harmony_.keyRoot >= 0)
+            stable = (uint16_t)((1 << harmony_.keyRoot) | (1 << ((harmony_.keyRoot + 7) % 12)) |
+                                (1 << ((harmony_.keyRoot + (harmony_.scale == Harmony::Major || harmony_.scale == Harmony::Lydian ||
+                                                             harmony_.scale == Harmony::Mixolydian || harmony_.scale == Harmony::MajorPenta ? 4 : 3)) % 12)));
+        // left open now and then (a question back), more with Contrast
+        const bool open = rnd() < 0.15f + 0.3f * p_.contrast;
+        if (stable && !open) {
+            const int p = (int)std::lround(ans[aN - 1].pitch);
+            const int prev = aN > 1 ? (int)std::lround(ans[aN - 2].pitch) : p;
+            int best = p, bestD = 99;
+            for (int d = -4; d <= 4; ++d) {
+                const int q = p + d;
+                if (!(stable >> (((q % 12) + 12) % 12) & 1)) continue;
+                if (realMask && !(realMask >> (((q % 12) + 12) % 12) & 1)) continue;
+                // prefer arriving by step, from above (a falling resolution)
+                const int cost = std::abs(d) * 2 + (q > prev ? 1 : 0) + (q == prev ? 3 : 0);
+                if (cost < bestD) { bestD = cost; best = q; }
+            }
+            ans[aN - 1].pitch = (float)best;
+        }
+    }
+    // a leap is followed by a step back (melodies fill the gap they open)
+    for (int i = 2; i < aN; ++i) {
+        const float leap = ans[i - 1].pitch - ans[i - 2].pitch;
+        const float next = ans[i].pitch - ans[i - 1].pitch;
+        if (std::fabs(leap) > 5.f && next * leap > 0.f && ans[i].pitched && i < aN - 1)
+            ans[i].pitch = pitchOf(degOf(ans[i - 1].pitch) + (leap > 0 ? -1 : 1));
+    }
+
+    // --- register: move the whole phrase (keep its shape), contrast may take it an octave away
+    float mean = 0.f;
+    for (int i = 0; i < aN; ++i) mean += ans[i].pitch;
+    mean /= std::max(1, aN);
+    const float center = 0.5f * (p_.rangeLow + p_.rangeHigh);
+    float oct = 0.f;
+    if (rnd() < p_.contrast * 0.8f) oct = mean < center ? 12.f : -12.f;
+    while (mean + oct > p_.rangeHigh - 3) oct -= 12.f;
+    while (mean + oct < p_.rangeLow + 3) oct += 12.f;
+
+    // --- time, articulation, dynamics: shaped over the phrase
+    int peak = 0;
+    for (int i = 1; i < aN; ++i) if (ans[i].pitch > ans[peak].pitch) peak = i;
+    const float meanV = playerMeanVel();
+    float t = 0.f;
+    int k = 0;
+    for (int i = 0; i < aN && k < cap; ++i) {
+        float ioi = i ? std::max(0.03f, ans[i].ioi) : 0.f;
+        // rubato: pushes a little toward the peak, broadens at the end
+        if (i > 0 && i <= peak) ioi *= 1.f - 0.06f * h;
+        if (i == aN - 1) ioi *= 1.f + 0.25f * h;
+        if (i == aN - 2) ioi *= 1.f + 0.1f * h;
+        t += ioi;
+        const float jitter = i ? h * 0.006f * (rndSigned() + rndSigned()) : 0.f;
+        const float nextIoi = i + 1 < aN ? std::max(0.03f, ans[i + 1].ioi) : 0.f;
+        float dur;
+        if (i + 1 < aN) {
+            dur = nextIoi * artic;
+            if (artic > 0.85f) dur = nextIoi + 0.015f;              // legato: a slight overlap
+        } else {
+            dur = std::max(lastLen, pace * 2.f) * (1.f + 0.4f * h); // the last note rings
+        }
+        // dynamics: from your phrase, rising to the peak, easing off at the end
+        float shape = 0.f;
+        if (i <= peak && peak > 0) shape = 0.08f * h * (float)i / (float)peak;
+        else if (i > peak) shape = 0.08f * h * (1.f - 2.f * (float)(i - peak) / (float)std::max(1, aN - 1 - peak));
+        const float v = answerVel(ans[i].vel, ans[i].vel, meanV, shape);
+        int pitch = (int)std::lround(ans[i].pitch + oct);
+        if (pitch > p_.rangeHigh || pitch < p_.rangeLow) pitch = foldToRange(pitch);
+        if (realMask && ans[i].pitched && rnd() < p_.scaleLock) {
+            pitch = snapToMask(pitch, realMask, 1);
+            if (pitch > p_.rangeHigh) pitch = snapToMask(pitch - 12, realMask, -1);
+            if (pitch < p_.rangeLow) pitch = snapToMask(pitch + 12, realMask, 1);
+        }
+        out[k].time = std::max(0.f, t + jitter);
+        out[k].dur = std::clamp(dur, 0.03f, 4.f);
+        out[k].pitch = std::clamp(pitch, 0, 127);
+        out[k].velocity = std::clamp((int)std::lround(1.f + v * 126.f), 1, 127);
+        out[k].glide = i > 0 && ans[i].glide && ans[i].pitched;
+        out[k].harmony = false;
+        ++k;
+    }
+
+    // --- chords: a second voice, a held bass note, voicings when you play chords
+    const float cA = p_.chords;
+    if (cA > 0.f && tonal && k > 0) {
+        const int melN = k;
+        const bool chordy = polyHeard_ >= 2.2f;              // you play chords (strummed or struck)
+        const bool strum = chordy && p_.source != 1;          // by ear: a guitar, strummed low to high
+        const float phraseEnd = out[melN - 1].time + out[melN - 1].dur;
+        int melMin = 127;
+        for (int i = 0; i < melN; ++i) melMin = std::min(melMin, out[i].pitch);
+        const int root = harmony_.chordRoot >= 0 ? harmony_.chordRoot : harmony_.keyRoot;
+        // a held bass note under the whole phrase
+        if (root >= 0 && cA >= 0.5f && k < cap) {
+            int b = melMin - 7;
+            while (((b % 12) + 12) % 12 != root) --b;
+            while (b < std::max(p_.rangeLow, 28)) b += 12;
+            if (b < melMin - 4) {
+                out[k] = GenNote{};
+                out[k].time = 0.f; out[k].dur = std::min(phraseEnd, 8.f);
+                out[k].pitch = b; out[k].velocity = std::max(1, (int)(0.55f * meanV * 127.f));
+                out[k].harmony = true;
+                ++k;
+            }
+        }
+        for (int i = 0; i < melN && k < cap - 3; ++i) {
+            const bool strong = i == 0 || i == melN - 1 || i == peak || out[i].dur >= 0.35f;
+            if (!strong || out[i].glide) continue;
+            if (rnd() > (chordy ? 0.4f + 0.6f * cA : 0.9f * cA)) continue;
+            const int m = out[i].pitch;
+            // which notes: the chord you play, or, under a single voice, a third or sixth below
+            uint16_t set;
+            int voices;
+            if (chordy && harmony_.chordMask) { set = harmony_.chordMask; voices = cA > 0.7f ? 3 : 2; }
+            else {
+                set = 0;
+                const uint16_t sm = mask ? mask : (uint16_t)0xFFF;
+                for (int d : {3, 4, 8, 9}) {                  // thirds and sixths below, in the scale
+                    const int pc = ((m - d) % 12 + 12) % 12;
+                    if (sm >> pc & 1) set |= (uint16_t)(1 << pc);
+                }
+                // on a chord tone, stay in the chord if that leaves something
+                if (harmony_.chordMask && (harmony_.chordMask >> (m % 12) & 1) && (set & harmony_.chordMask)) set &= harmony_.chordMask;
+                voices = cA > 0.6f ? 2 : 1;
+            }
+            set &= (uint16_t)~(1 << (m % 12));
+            int picked = 0;
+            int vp[3];
+            for (int q = m - 2; q >= std::max(m - 12, p_.rangeLow) && picked < voices; --q)
+                if (set >> ((q % 12 + 12) % 12) & 1) vp[picked++] = q;
+            // broken: the voices follow the melody note, falling; else struck with it (or strummed into it)
+            const float arpStep = p_.arpeggio * std::min(out[i].dur, 0.6f) / (float)(picked + 1);
+            for (int v = 0; v < picked && k < cap; ++v) {
+                const int idx = picked - 1 - v;                 // lowest first
+                out[k] = GenNote{};
+                if (arpStep > 0.02f) {
+                    const float d = arpStep * (float)(picked - idx);  // just under the melody first
+                    out[k].time = out[i].time + d;
+                    out[k].dur = std::max(0.05f, out[i].dur - d + 0.1f);
+                } else {
+                    out[k].time = std::max(0.f, out[i].time - (strum ? 0.018f * (float)(picked - v) : 0.f));
+                    out[k].dur = out[i].dur + (strum ? 0.018f * (float)(picked - v) : 0.f);
+                }
+                out[k].pitch = std::clamp(vp[idx], 0, 127);
+                out[k].velocity = std::max(1, out[i].velocity * 3 / 4);
+                out[k].harmony = true;
+                ++k;
+            }
+        }
+    }
+    return k;
+}
+
+// You play chords: it answers with chords, in your rhythm, on your progression developed
+// (repeated, started elsewhere, reversed, moved along the scale), ending on the home chord.
+// Voicings move as little as possible from one chord to the next; strummed low to high.
+int Engine::generateChordPhrase(int callN, GenNote* out, int cap) {
+    struct Ev { float ioi, dur, vel; int root; uint16_t mask; };
+    Ev call[32];
+    int n = 0;
+    for (int i = 0; i < callN && n < 32; ++i) {
+        const MemEvent& e = onsets_.at(onsets_.count() - callN + i);
+        call[n++] = {i ? std::min(e.ioi, 2.f) : 0.f, e.dur, e.velocity, e.chordRoot, e.chordMask};
+    }
+    // fill events heard without a chord with the previous one
+    for (int i = 0; i < n; ++i)
+        if (call[i].root < 0) { call[i].root = i ? call[i - 1].root : harmony_.chordRoot; call[i].mask = i ? call[i - 1].mask : harmony_.chordMask; }
+    if (call[0].root < 0) return generate(n, out, cap);
+    const uint16_t scale = answerScaleMask();
+    const float dev = std::clamp(1.f - p_.fidelity + 0.3f * p_.randomness, 0.f, 1.f);
+    const float h = p_.humanize;
+    // the progression, developed
+    Ev ans[32];
+    for (int i = 0; i < n; ++i) ans[i] = call[i];
+    const float r = rnd();
+    if (r < dev * 0.35f && n > 2) {                       // starts from its second chord
+        for (int i = 0; i < n; ++i) { ans[i].root = call[(i + 1) % n].root; ans[i].mask = call[(i + 1) % n].mask; }
+    } else if (r < dev * 0.6f && n > 2) {                 // the chords in reverse order
+        for (int i = 0; i < n; ++i) { ans[i].root = call[n - 1 - i].root; ans[i].mask = call[n - 1 - i].mask; }
+    } else if (r < dev * 0.8f && scale) {                 // moved one step along the scale
+        const int dir = rnd() < 0.5f ? 1 : -1;
+        for (int i = 0; i < n; ++i) {
+            int nr = ans[i].root;
+            for (int d = 1; d <= 2; ++d) { const int q = ((ans[i].root + dir * d) % 12 + 12) % 12; if (scale >> q & 1) { nr = q; break; } }
+            // keep the chord in the scale: its third and fifth from the scale
+            uint16_t m = (uint16_t)(1 << nr);
+            for (int iv : {3, 4}) if (scale >> ((nr + iv) % 12) & 1) { m |= (uint16_t)(1 << ((nr + iv) % 12)); break; }
+            for (int iv : {7, 6, 8}) if (scale >> ((nr + iv) % 12) & 1) { m |= (uint16_t)(1 << ((nr + iv) % 12)); break; }
+            ans[i].root = nr; ans[i].mask = m;
+        }
+    }
+    // the ending: home (the key's tonic chord), unless left open
+    if (harmony_.keyRoot >= 0 && rnd() > 0.15f + 0.3f * p_.contrast) {
+        const int kr = harmony_.keyRoot;
+        const bool minor = scale && !(scale >> ((kr + 4) % 12) & 1);
+        ans[n - 1].root = kr;
+        ans[n - 1].mask = (uint16_t)((1 << kr) | (1 << ((kr + (minor ? 3 : 4)) % 12)) | (1 << ((kr + 7) % 12)));
+    }
+    const int voices = p_.chords >= 0.7f ? 4 : 3;
+    const bool bass = p_.chords >= 0.4f;
+    const float pace = 0.5f;
+    int prev[4] = {0, 0, 0, 0};
+    bool havePrev = false;
+    float t = 0.f;
+    int k = 0;
+    for (int i = 0; i < n && k + voices + 1 < cap; ++i) {
+        if (i) t += std::max(0.05f, ans[i].ioi) * (i == n - 1 ? 1.f + 0.2f * h : 1.f);
+        const float next = i + 1 < n ? std::max(0.05f, ans[i + 1].ioi) : 0.f;
+        const float dur = i + 1 < n ? next + 0.02f : std::max(1.2f, 2.f * pace) * (1.f + 0.4f * h);
+        // all chord tones from 52 to 76; pick `voices` adjacent ones closest to the previous voicing
+        int cand[16], nc = 0;
+        for (int q = 52; q <= 76 && nc < 16; ++q) if (ans[i].mask >> (q % 12) & 1) cand[nc++] = q;
+        if (nc < voices) continue;
+        int bestS = 0;
+        long bestCost = -1;
+        for (int st = 0; st + voices <= nc; ++st) {
+            long cost = 0;
+            if (havePrev) for (int v = 0; v < voices; ++v) cost += std::abs(cand[st + v] - prev[v]);
+            else cost = std::abs(cand[st] + cand[st + voices - 1] - 2 * 62);   // first chord: around the middle
+            bool hasRoot = false;
+            for (int v = 0; v < voices; ++v) hasRoot |= cand[st + v] % 12 == ans[i].root;
+            if (!hasRoot) cost += 12;                                         // the chord must be heard as itself
+            if (bestCost < 0 || cost < bestCost) { bestCost = cost; bestS = st; }
+        }
+        for (int v = 0; v < voices; ++v) prev[v] = cand[bestS + v];
+        havePrev = true;
+        const float vel = answerVel(ans[i].vel, ans[i].vel, playerMeanVel(), 0.f);
+        // strummed (16 ms between strings) .. broken over the chord's length, up then down in turn
+        const int total = voices + (bass ? 1 : 0);
+        const float span = i + 1 < n ? next : std::min(dur, 1.2f);
+        const float spread = std::max(0.016f, p_.arpeggio * 0.9f * span / (float)total);
+        const bool down = p_.arpeggio > 0.3f && (i % 2 == 1);
+        int idx = 0;
+        if (bass) {
+            int b = 40;
+            while (b % 12 != ans[i].root) ++b;
+            out[k] = GenNote{};
+            out[k].time = t; out[k].dur = dur; out[k].pitch = b;
+            out[k].velocity = std::clamp((int)std::lround(1.f + vel * 0.85f * 126.f), 1, 127);
+            out[k].harmony = true;
+            ++k; ++idx;
+        }
+        for (int v = 0; v < voices; ++v, ++idx) {
+            out[k] = GenNote{};
+            const int slot = down ? (bass ? 1 : 0) + (voices - 1 - v) : idx;
+            out[k].time = t + spread * (float)slot + h * 0.004f * rndSigned() * (1.f + 3.f * p_.arpeggio);
+            out[k].dur = std::max(0.05f, dur - spread * (float)slot);
+            out[k].pitch = prev[v];
+            out[k].velocity = std::clamp((int)std::lround(1.f + vel * (v == voices - 1 ? 1.f : 0.85f) * 126.f), 1, 127);
+            out[k].harmony = v != voices - 1;                 // the top voice is the melody
+            ++k;
+        }
+    }
+    return k;
+}
+
 void Engine::trigger(int64_t t, const Transport& tr, int64_t blockStart, int reason, float info) {
     const int heard = newEvents_;
     float len = newEvents_ * p_.length;
@@ -710,27 +1177,70 @@ void Engine::trigger(int64_t t, const Transport& tr, int64_t blockStart, int rea
     GenNote notes[kMaxAnswer];
     // reflex answers stay immediate: only phrases are put on your pulse
     const bool groove = grooveActive() && reason != TimelineEvent::Reflex;
-    const int k = groove ? generateGroove(t, heard, notes, kMaxAnswer) : generate(n, notes, kMaxAnswer);
+    const bool phrase = p_.phrases && !groove && reason != TimelineEvent::Reflex;
+    const int k = groove ? generateGroove(t, heard, notes, kMaxAnswer)
+                : phrase ? generatePhrase(heard, notes, kMaxAnswer)
+                         : generate(n, notes, kMaxAnswer);
     int freeSlots = 0;
     for (auto& s : pool_) if (!s.used) ++freeSlots;
     // you are still holding your note: its last note may be held as long as yours
     const bool tie = p_.sustain > 0.f && playerHolding() && rnd() < p_.sustain;
-    for (int i = 0; i < k && freeSlots >= 2; ++i, freeSlots -= 2) {
+    int lastMel = -1;
+    for (int i = 0; i < k; ++i) if (!notes[i].harmony) lastMel = i;
+    auto bendValue = [this](float semis) {
+        return (int16_t)std::clamp(8192 + (int)std::lround(semis / (float)p_.bendRange * 8192.f), 0, 16383);
+    };
+    auto scheduleBend = [&](int64_t when, int16_t v) {
+        for (auto& sl : pool_)
+            if (!sl.used) {
+                sl.used = true; sl.time = when; sl.id = 0; sl.pitch = 0; sl.vel = 0; sl.on = false;
+                sl.tied = false; sl.bend = v; --freeSlots;
+                return;
+            }
+    };
+    bool anyGlide = false;
+    for (int i = 0; i < k && freeSlots >= 2;) {
+        // a glide group: notes reached by sliding, within the synth's bend range, are one held note
+        int j = i;
+        if (!notes[i].harmony)
+            while (j + 1 < k && notes[j + 1].glide && !notes[j + 1].harmony &&
+                   std::abs(notes[j + 1].pitch - notes[i].pitch) <= p_.bendRange && freeSlots > 24)
+                ++j;
         uint32_t id = nextId_++;
         if (id == 0) id = nextId_++;
         int64_t on = t + (int64_t)(notes[i].time * sr_);
         if (!groove) on = snapToGrid(on, tr, blockStart);           // the host grid, when it is not your own
-        int64_t off = on + std::max<int64_t>(1, (int64_t)(notes[i].dur * sr_));
+        const int64_t endT = t + (int64_t)((notes[j].time + notes[j].dur) * sr_) + (on - t - (int64_t)(notes[i].time * sr_));
+        int64_t off = std::max(on + 1, endT);
+        if (!notes[i].harmony && (anyGlide || j > i)) scheduleBend(on - 1, 8192);   // start straight
         schedule(on, id, notes[i].pitch, notes[i].velocity, true);
-        if (tie && i == k - 1) {
+        --freeSlots;
+        for (int m = i + 1; m <= j; ++m) {
+            // the slide: reaches the new pitch by the time the note would have started
+            const float from = (float)(notes[m - 1].pitch - notes[i].pitch), to = (float)(notes[m].pitch - notes[i].pitch);
+            const float g = std::clamp(0.5f * (notes[m].time - notes[m - 1].time), 0.025f, 0.09f);
+            const int steps = std::max(2, (int)(g / 0.006f));
+            const int64_t t1 = t + (int64_t)(notes[m].time * sr_);
+            for (int q = 1; q <= steps; ++q) {
+                const float u = (float)q / (float)steps;
+                const float sm = u * u * (3.f - 2.f * u);              // eases in and out
+                scheduleBend(t1 - (int64_t)(g * sr_) + (int64_t)(u * g * sr_), bendValue(from + (to - from) * sm));
+            }
+            anyGlide = true;
+            glideUntil_ = std::max(glideUntil_, off + (int64_t)(0.3 * sr_));
+        }
+        if (tie && j == lastMel) {
             const int64_t cap = on + (int64_t)(8.0 * sr_);           // never hangs
             schedule(cap, id, notes[i].pitch, 0, false, true, on, off);
             off = cap;
         } else {
             schedule(off, id, notes[i].pitch, 0, false);
         }
+        --freeSlots;
         answerEnd_ = std::max(answerEnd_, off);
+        i = j + 1;
     }
+    if (anyGlide) scheduleBend(answerEnd_ + (int64_t)(0.25 * sr_), 8192);   // straight again after the release
     if (k > 0) {
         answering_ = true;
         TimelineEvent ev;
@@ -742,7 +1252,7 @@ void Engine::trigger(int64_t t, const Transport& tr, int64_t blockStart, int rea
 void Engine::yieldAt(int64_t t) {
     for (auto& s : pool_) {
         if (!s.used) continue;
-        if (s.on && s.time >= t) s.used = false;
+        if ((s.on || s.bend >= 0) && s.time >= t) s.used = false;
         else if (!s.on && s.time > t) { s.time = t; s.tied = false; }
     }
 }
@@ -771,6 +1281,25 @@ void Engine::timelinePush(int64_t t, uint8_t kind, int pitch, int vel) {
 }
 
 void Engine::onHeard(const HeardEvent& e, const Transport& tr, int64_t blockStart) {
+    // its own synth reaching its input (it is placed after the synth, the mic hears the speakers):
+    // an attack at the pitch (or an octave) of one of its notes that just started is its own
+    if (!e.midi && e.type == HeardEvent::Start && e.pitched && !playingAlong()) {
+        const int q = (int)std::lround(e.pitch);
+        for (int d : {0, 12, -12}) {
+            const int r = q + d;
+            if (r < 0 || r > 127 || !soundId_[r]) continue;
+            const int64_t since = e.time - lastEmitOn_[r];
+            // (its sound comes back within the latency of the path: a few ms to ~80 ms; a note you
+            // play again at that pitch comes later than that)
+            if (since > -(int64_t)(0.005 * sr_) && since < (int64_t)(0.08 * sr_)) {
+                ++selfHeard_; lastSelfHeard_ = e.time;
+                selfStart_ = true;                       // its end is ignored too
+                return;
+            }
+        }
+    }
+    if (!e.midi && e.type == HeardEvent::End && selfStart_) { selfStart_ = false; return; }
+    if (!e.midi && e.type == HeardEvent::Start) selfStart_ = false;
     // MIDI notes go to the timeline one by one in onMidi (chords, legato)
     if (!e.midi && e.type == HeardEvent::End)
         timelinePush(e.time, TimelineEvent::PlayerOff, (int)std::lround(e.pitch), 0);
@@ -790,10 +1319,12 @@ void Engine::onHeard(const HeardEvent& e, const Transport& tr, int64_t blockStar
 
     releaseTied(e.time);
     lastAttack_ = e.time;
+    noteChordOfLastEvent();
     MemEvent m;
     m.pitch = e.pitch;
     m.pitched = e.pitched;
     m.velocity = e.velocity;
+    m.glide = e.legato && !e.midi;
     if (!e.midi) {
         const float v = e.velocity;
         lastAttackDb_ = v * 60.f - 60.f;                         // the analyser maps -60..0 dB to 0..1
@@ -879,8 +1410,13 @@ void Engine::onMidi(const MidiIn& m, const Transport& tr, int64_t blockStart) {
     // our own answer coming back (MIDI loop): ignore it
     // (an echo comes back within a block or two; a held answer note can last long, so a real
     // note at the same pitch later on is yours)
-    if (m.ch == p_.channel && t - lastEmitOn_[p] < (int64_t)(0.1 * sr_)) {
+    // Also on another channel (a track or a send that changes it), or later (big buffers): a MIDI
+    // loop gives back exactly the velocity it sent, which a player hardly ever matches.
+    const int64_t since = t - lastEmitOn_[p];
+    const bool sameVel = std::abs(m.vel - (int)lastEmitVel_[p]) <= 1;
+    if ((m.ch == p_.channel && since < (int64_t)(0.1 * sr_)) || (sameVel && since >= 0 && since < (int64_t)(0.3 * sr_))) {
         echoHeld_[p] = true;
+        ++selfHeard_; lastSelfHeard_ = t;
         return;
     }
     if (held_[p]) return;                       // repeated note-on without note-off
@@ -905,13 +1441,17 @@ void Engine::onMidi(const MidiIn& m, const Transport& tr, int64_t blockStart) {
                 last.velocity = std::max(last.velocity, m.vel / 127.f);
             };
             raise(recent_);
+            raise(onsets_);
             if (!p_.freeze) raise(memory_);
+            ++lastStrike_;
             lastMidiEventPitch_ = p;
         }
         return;
     }
     lastMidiStart_ = t;
     lastMidiEventPitch_ = p;
+    if (lastStrike_ > 0) polyHeard_ = 0.7f * polyHeard_ + 0.3f * (float)lastStrike_;
+    lastStrike_ = 1;
     HeardEvent e;
     e.type = HeardEvent::Start;
     e.time = t; e.commitTime = t;
@@ -942,11 +1482,16 @@ void Engine::emit(int64_t blockStart, int n, MidiSink& out) {
     for (int i = 0; i < k; ++i) {
         const Slot& s = emitBuf_[i];
         const int off = (int)std::clamp<int64_t>(s.time - blockStart, 0, n - 1);
+        if (s.bend >= 0) {
+            if (s.bend != lastBendOut_) { out.pitchBend(off, ch, s.bend); lastBendOut_ = s.bend; }
+            continue;
+        }
         if (s.on) {
             if (soundId_[s.pitch] != 0) out.noteOff(off, ch, s.pitch);
             out.noteOn(off, ch, s.pitch, s.vel);
             soundId_[s.pitch] = s.id;
             lastEmitOn_[s.pitch] = blockStart + off;
+            lastEmitVel_[s.pitch] = s.vel;
             ++notesSent_;
             TimelineEvent ev;
             ev.time = blockStart + off; ev.kind = TimelineEvent::AnswerOn; ev.pitch = s.pitch; ev.vel = s.vel;
@@ -966,6 +1511,7 @@ void Engine::emit(int64_t blockStart, int n, MidiSink& out) {
 }
 
 void Engine::updateBend(int n, MidiSink& out) {
+    if (now_ + n < glideUntil_) return;                   // its own glides are playing
     float target = 0.f, d = 0.f;
     if (p_.source != 1 && analyzer_.noteDeviation(d)) target = std::fabs(d) < 0.08f ? 0.f : d;
     if (p_.source != 0 && heldCount_ > 0 && std::fabs(midiBendSemis_) > 0.01f) target = midiBendSemis_;
@@ -1071,6 +1617,9 @@ void Engine::process(const float* in, int n, const Transport& tr, MidiSink& out)
         if (tHeld < blockStart + n)
             trigger(std::max(tHeld, blockStart), tr, blockStart, TimelineEvent::Held, (float)wait);
     }
+    // how many notes you play together (audio: from the chroma, while you play)
+    if (p_.source != 1 && analyzer_.isActive())
+        polyHeard_ += (analyzer_.polyphony() - polyHeard_) * std::min(1.f, (float)n / (float)(0.6 * sr_));
     // rhythm: your pulse, and playing along on it
     pulse_.update(blockStart + n);
     if (p_.respond && playingAlong()) {

@@ -17,6 +17,7 @@ struct HeardEvent {
     float centroidHz = 0.f;  // spectral centroid
     float flatness = 0.f;    // 0 = tonal, 1 = noise
     bool midi = false;       // came from MIDI input (exact), not from the ears
+    bool legato = false;     // reached without a new attack (legato, slide, glide)
 };
 
 struct AnalyzerSettings {
@@ -61,7 +62,17 @@ public:
 private:
     void analyseFrame(int64_t frameEnd);
     void onsetAnalysis(int64_t frameEnd, bool& onset);
-    void pitchAnalysis(float& midi, float& conf);
+    // combTau > 0: first remove a note still ringing, of that period (x[n] - x[n - combTau]),
+    // so that the pitch of the new note on top of it can be found. energy: of what is analysed.
+    void pitchAnalysis(float& midi, float& conf, float combTau = 0.f, float* energy = nullptr, float combTau2 = 0.f);
+    float combTau_ = 0.f, combTau2_ = 0.f;
+    float prevPitch_ = 0.f;              // the note before the last one (pitched), and when it started
+    int64_t prevStart_ = -1000000000, noteStart_ = -1000000000;
+    bool pendLegato_ = false;
+    float poly_ = 1.f;       // how many notes sound together, smoothed (from the chroma)
+public:
+    float polyphony() const { return poly_; }
+private:
     void startPending(int64_t t);
     void commitPending(int64_t now, bool pitched, float pitch);
     void endNote(int64_t t);

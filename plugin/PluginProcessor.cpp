@@ -92,6 +92,8 @@ juce::AudioProcessorValueTreeState::ParameterLayout DialogueProcessor::createLay
     p.push_back(pct2("groove", u8("Groove"), 0.6f));
     p.push_back(pct2("sustain", u8("Held notes"), 0.5f));
     p.push_back(pct2("bend", u8("Bends"), 0.f));
+    p.push_back(pct2("chords", u8("Chords"), 0.f));
+    p.push_back(pct2("arpeggio", u8("Arpeggio"), 0.f));
     p.push_back(std::make_unique<AudioParameterChoice>(
         ParameterID{"bendrange", 2}, u8("Bend range"), StringArray{u8("±2"), u8("±12"), u8("±24"), u8("±48")}, 0));
     return {p.begin(), p.end()};
@@ -185,6 +187,8 @@ lpfd::Params DialogueProcessor::readParams() const {
     p.scaleType = juce::roundToInt(pScaleType->load());
     p.scaleCustom = juce::roundToInt(pScaleCustom->load());
     p.groove = pGroove->load();
+    p.chords = apvts.getRawParameterValue("chords")->load();
+    p.arpeggio = apvts.getRawParameterValue("arpeggio")->load();
     p.sustain = pSustain->load();
     p.bend = pBend->load();
     static const int ranges[] = {2, 12, 24, 48};
@@ -317,6 +321,8 @@ void DialogueProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::Mid
     uiPlayingAlong.store(engine.playingAlong());
     uiAttackDb.store(engine.lastAttackDb());
     uiAnswerScale.store((int)engine.answerScaleMask());
+    uiSelfHeard.store(engine.selfHeardCount());
+    uiSelfHeardAgo.store((float)engine.secondsSinceSelfHeard());
 }
 
 void DialogueProcessor::processBlockBypassed(juce::AudioBuffer<float>&, juce::MidiBuffer& midi) {

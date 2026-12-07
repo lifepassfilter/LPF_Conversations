@@ -508,6 +508,12 @@ public:
         answeringNow = phase == (int)lpfd::Engine::Phase::Answering;
 
         // answer notes in the last minute (from the conversation history)
+        if (slowTick) {
+            // the footer button warns when it hears its own notes
+            const bool selfNow = proc.uiSelfHeard.load() >= 2 && proc.uiSelfHeardAgo.load() < 30.f;
+            const juce::String want = selfNow ? u8("It seems to hear itself: Routing check") : u8("Nothing coming out? Routing check");
+            if (diagBtn.getButtonText() != want) diagBtn.setButtonText(want);
+        }
         if (slowTick && routing.isVisible()) {
             const int n = proc.timeline().read(tl.data(), (int)tl.size());
             sentLastMinute = 0;
@@ -648,11 +654,9 @@ public:
         auto* focused = juce::Component::getCurrentlyFocusedComponent();
         const bool onButton = dynamic_cast<juce::Button*>(focused) != nullptr;
         const juce::juce_wchar c = juce::CharacterFunctions::toLowerCase(k.getTextCharacter());
-        if (k == juce::KeyPress::spaceKey && !onButton) { respondBtn.triggerClick(); return true; }
-        if (c == 'f') { freezeBtn.triggerClick(); return true; }
-        if (c == 's') { measureBtn.triggerClick(); return true; }
+        // the only shortcut: help (everything else goes to the host: Space for its transport...)
+        juce::ignoreUnused(onButton);
         if (c == '?') { openDialog(help); return true; }
-        if (c >= '1' && c <= '8') { applyPreset((int)(c - '1')); return true; }
         return false;
     }
 
@@ -680,14 +684,14 @@ private:
             addAndMakeVisible(c);
         }
         respondBtn.setTitle(u8("Answer"));
-        respondBtn.setDescription(u8("Off: it listens and learns without answering. Shortcut: Space."));
+        respondBtn.setDescription(u8("Off: it listens and learns without answering."));
         addAndMakeVisible(respondBtn);
         respondAtt = std::make_unique<ButtonAtt>(proc.apvts, "respond", respondBtn);
         styleButton(helpBtn, "help");
         styleButton(displayBtn, "display");
         helpBtn.onClick = [this] { openDialog(help); };
         displayBtn.onClick = [this] { openDialog(display); };
-        helpBtn.setDescription(u8("How it works, keyboard shortcuts. Shortcut: ?"));
+        helpBtn.setDescription(u8("How it works, keyboard shortcuts."));
         displayBtn.setDescription(u8("Theme, text size, accessibility."));
         addAndMakeVisible(helpBtn);
         addAndMakeVisible(displayBtn);
@@ -718,7 +722,7 @@ private:
         freezeBtn.setClickingTogglesState(true);
         styleButton(freezeBtn, {}, false, 14.f);
         freezeBtn.setTitle(u8("Freeze memory"));
-        freezeBtn.setDescription(u8("It stops learning, but keeps listening and answering. Shortcut: F."));
+        freezeBtn.setDescription(u8("It stops learning, but keeps listening and answering."));
         freezeAtt = std::make_unique<ButtonAtt>(proc.apvts, "freeze", freezeBtn);
         addAndMakeVisible(freezeBtn);
         styleButton(clearBtn, {}, false, 14.f);
@@ -1026,7 +1030,7 @@ private:
         gateSlider.textFromValueFunction = [](double v) { return juce::String(juce::roundToInt(v)) + " dB"; };
         gateSlider.onValueChange = [this] { repaint(hearingR); };
         styleButton(measureBtn, "wave", false, 14.f);
-        measureBtn.setDescription(u8("Don't play for 3 seconds: it measures the room noise and sets the threshold just above it. Shortcut: S."));
+        measureBtn.setDescription(u8("Don't play for 3 seconds: it measures the room noise and sets the threshold just above it."));
         measureBtn.onClick = [this] { proc.requestCalibration(); };
         addAndMakeVisible(measureBtn);
         addAndMakeVisible(timelineAcc);
@@ -1099,7 +1103,7 @@ private:
             auto* b = presetBtns.add(new juce::TextButton(u8(ui::presets()[(size_t)i].name)));
             styleButton(*b, {}, false, 14.f);
             b->setRadioGroupId(5100);
-            b->setDescription(u8(ui::presets()[(size_t)i].desc) + u8(" Shortcut: ") + juce::String(i + 1) + ".");
+            b->setDescription(u8(ui::presets()[(size_t)i].desc));
             b->onClick = [this, i] { applyPreset(i); };
             character.addAndMakeVisible(b);
         }
@@ -1144,7 +1148,7 @@ private:
         }));
         add(new QSlider(proc, "humanize", "Feel", "Machine", "Human", [](double v) {
             return v < 0.1 ? u8("Instant reaction, strict timing, even dynamics.")
-                           : u8("Reacts with a slightly varying delay, breathes, varies its dynamics.");
+                           : u8("Phrases like you: leans into the peak, broadens the end, breathes.");
         }));
         styleButton(advancedBtn, "right", false, 14.f);
         advancedBtn.getProperties().set("iconRight", true);
@@ -1325,7 +1329,17 @@ private:
             return v < 0.03 ? u8("Its notes stay straight.")
                             : u8("Follows your bends and vibrato with pitch bend (") + juce::String(juce::roundToInt(v * 100)) + " %).";
         }));
-        bendChoice = std::make_unique<ui::Choice>(*proc.apvts.getParameter("bendrange"), u8("Your synth's bend range (semitones)"),
+        addQ(new QSlider(proc, "chords", u8("Chords"), u8("One voice"), u8("Chords"), [](double v) {
+            return v < 0.03 ? u8("A single melodic line.")
+                 : v < 0.4 ? u8("A second voice (a third or sixth below) on its long notes. When you play chords, it answers in chords.")
+                 : v < 0.7 ? u8("A second voice, a bass note held under the phrase, and chords when you play chords.")
+                           : u8("Full chords: four voices and a bass, moving as little as possible from one chord to the next.");
+        }));
+        addQ(new QSlider(proc, "arpeggio", u8("Arpeggio"), u8("Together"), u8("Broken"), [](double v) {
+            return v < 0.05 ? u8("Its chords are struck together (strummed, if you strum).")
+                            : u8("Its chords are broken, note after note, over ") + juce::String(juce::roundToInt(v * 100)) + u8("% of each chord.");
+        }));
+        bendChoice = std::make_unique<ui::Choice>(*proc.apvts.getParameter("bendrange"), u8("Your synth's bend range (semitones): for its glides and your bends"),
                                                   juce::StringArray{u8("±2"), u8("±12"), u8("±24"), u8("±48")});
         bendChoice->labelHeight = 24;
         advInner.addAndMakeVisible(*bendChoice);
@@ -1409,10 +1423,12 @@ private:
         place(*advSliders[3], 74);                  // held notes
         place(*advSliders[4], 74);                  // bends
         place(*bendChoice, 70);
+        place(*advSliders[5], 74);                  // chords
+        place(*advSliders[6], 74);                  // arpeggio
         place(*headings[hi++], 28);                 // SCALE
         place(*scaleChoice, 70);
         place(*scaleKeys, 116);
-        place(*advSliders[5], 74);                  // scale lock
+        place(*advSliders[7], 74);                  // scale lock
         place(*headings[hi++], 28);                 // RANGE
         place(strip, 34);
         {
@@ -1422,8 +1438,8 @@ private:
         }
         place(*advLabels[li++], 20);
         place(*headings[hi++], 28);
-        place(*advSliders[6], 74);                  // memory
-        place(*advSliders[7], 74);                  // fidelity
+        place(*advSliders[8], 74);                  // memory
+        place(*advSliders[9], 74);                  // fidelity
         place(*gridChoice, 70);
         place(*headings[hi++], 28);
         place(*sourceChoice, 70);
@@ -1514,13 +1530,20 @@ private:
         const int src = juce::roundToInt(getParam(proc, "source"));
         const bool audioOk = src == 1 || peak > gate;
         struct C { juce::String title, state, detail; bool good; };
+        // its own notes coming back to it (counted since the plugin opened; recent: last 30 s)
+        const uint32_t selfNow = proc.uiSelfHeard.load();
+        if (selfBase > selfNow) selfBase = selfNow;
+        const uint32_t selfHeardCount = selfNow - selfBase;
+        const bool selfHeard = selfHeardCount >= 2 && proc.uiSelfHeardAgo.load() < 30.f;
         const int ch = juce::roundToInt(getParam(proc, "channel"));
         C checks[3] = {
             {"Incoming sound", audioOk ? u8("received") : u8("nothing"),
              src == 1 ? u8("Listening to MIDI: play your keyboard.")
                       : (audioOk ? u8("Level ") + juce::String(juce::roundToInt(peak)) + u8(" dB, above the threshold (") + juce::String(juce::roundToInt(gate)) + " dB)."
                                  : u8("Nothing above the threshold. Check the track input, or lower the threshold.")), audioOk},
-            {u8("Answers sent"), juce::String(sentLastMinute) + u8(" notes in the last minute"), u8("On channel ") + juce::String(ch) + ".", sentLastMinute > 0},
+            selfHeard ? C{u8("It hears itself"), juce::String(selfHeardCount) + u8(" of its notes came back"),
+                          u8("Its synth reaches its input: put Conversations before the synth, don't send the synth back to its track, use headphones."), false}
+                      : C{u8("Answers sent"), juce::String(sentLastMinute) + u8(" notes in the last minute"), u8("On channel ") + juce::String(ch) + ".", sentLastMinute > 0},
             {u8("Received by your synth"), tested ? u8("your call") : u8("to check"),
              tested ? u8("Did you hear the C4? If not, follow the steps below.") : u8("The plugin can't see your synth: play the test note."), tested},
         };
@@ -1595,6 +1618,7 @@ public:
 private:
     // ================================================================ footer
     juce::TextButton diagBtn{u8("Nothing coming out? Routing check")};
+    uint32_t selfBase = 0;
 
     void buildFooter() {
         styleButton(diagBtn, "right", false, 13.5f);
@@ -1623,11 +1647,6 @@ private:
             ui::text(g, t, r.removeFromLeft(tw).withTrimmedLeft(6), L.body(13.f), p.muted);
             r.removeFromLeft(14);
         };
-        hint("Tab", u8("next control"));
-        hint(u8("← →"), u8("adjust"));
-        hint("Shift", u8("fine"));
-        hint("Space", u8("answer on/off"));
-        hint("F", u8("freeze"));
         hint("?", "help");
     }
 
@@ -1845,7 +1864,7 @@ private:
             {"It listens", "It remembers your notes, rhythms and dynamics, and recognises the scale, the chord and the pulse of your playing."},
             {"It waits its turn", "\u201cWhen does it answer?\u201d sets how many notes or how much silence it waits for. At the far left, it plays along with you."},
             {"It follows your rhythm", "Not the song's tempo: yours. On your pulse it answers your bars with your patterns (\u201cDoes it follow your rhythm?\u201d)."},
-            {"It answers in MIDI", "With your own phrases, quoted or reshuffled, imitated or contradicted. The sound comes from the synth on its output."},
+            {"It answers in MIDI", "It develops a motif of yours, phrased like you (legato, gliding, detached), and ends somewhere stable. With chords, if you want. The sound comes from the synth on its output."},
             {"The conversation", "You and It blocks for the last 12 seconds, with the reason for each answer. Thicker notes are louder."}};
         for (auto& pt : pts) {
             auto row = r.removeFromTop(72);
@@ -1854,19 +1873,19 @@ private:
         }
         r.removeFromTop(6);
         ui::text(g, "Keyboard", r.removeFromTop(24), L.body(15.5f, true), p.fg);
-        paintShortcuts(g, r.removeFromTop(5 * 30));
+        paintShortcuts(g, r.removeFromTop(3 * 30));
     }
 
     void paintShortcuts(juce::Graphics& g, juce::Rectangle<int> r) {
         auto& L = lookOf(*this);
         const auto& p = L.pal();
-        const char* keys[10][2] = {{"Tab", "Next control"}, {"Shift+Tab", "Previous control"}, {"← →", "Adjust"}, {"Shift", "Fine adjust"},
-                                   {"Space", "Answer on / off"}, {"F", "Freeze memory"}, {"S", "Measure silence"}, {"1 to 8", "Pick a character"},
-                                   {"Del", "Back to default"}, {"Esc", "Close, go back"}};
+        // the one shortcut, and the usual keys to get around without a mouse
+        const char* keys[6][2] = {{"?", "Help"}, {"Esc", "Close, go back"}, {"Tab", "Next control"}, {"Shift+Tab", "Previous control"},
+                                  {"← →", "Adjust"}, {"Del", "Back to default"}};
         g.setColour(p.hair);
         g.drawRect(r.toFloat(), 1.5f);
-        const int cw = r.getWidth() / 2, rh = r.getHeight() / 5;
-        for (int i = 0; i < 10; ++i) {
+        const int cw = r.getWidth() / 2, rh = r.getHeight() / 3;
+        for (int i = 0; i < 6; ++i) {
             auto c = juce::Rectangle<int>(r.getX() + (i % 2) * cw, r.getY() + (i / 2) * rh, cw, rh).reduced(8, 4);
             const int kw = 10 + (int)juce::GlyphArrangement::getStringWidth(L.mono(11.5f), u8(keys[i][0]));
             auto keyCol = c.removeFromLeft(72);
@@ -1969,7 +1988,7 @@ private:
         r.removeFromTop(4 * 70);
         r.removeFromTop(8);
         ui::text(g, "Keyboard", r.removeFromTop(24), L.body(15.5f, true), p.fg);
-        paintShortcuts(g, r.removeFromTop(5 * 30));
+        paintShortcuts(g, r.removeFromTop(3 * 30));
     }
 
     // ================================================================ live repaint + announcements

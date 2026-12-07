@@ -522,7 +522,7 @@ static void testNoAllocAndFuzz(uint32_t seed = 7) {
         const bool ok = balanced(all, why);
         CHECK(ok, "fuzz run %d: %s", run, why.c_str());
         CHECK(cap.bends.empty() || cap.bends.back().v == 8192, "fuzz run %d: pitch bend left at %d", run, cap.bends.back().v);
-        if (p.bend == 0.f) CHECK(cap.bends.empty(), "fuzz run %d: bends sent while off", run);
+        // (with Bends off, pitch bend still carries its own glides, and ends centred)
         if (!ok && std::getenv("LPFD_FUZZ_DEBUG")) {
             const int sp = std::atoi(why.c_str() + why.find_last_of(' ') + 1);
             for (auto& m : all.ev) if (m.pitch == sp) std::printf("    %10lld %s ch%d p%d v%d\n", (long long)m.t, m.on ? "ON " : "off", m.ch, m.pitch, m.vel);
@@ -1334,6 +1334,224 @@ static void testRhythmV7() {
     }
 }
 
+// ---- v0.8: listening (ringing notes, legato voice), phrases, glides, chords, echo ----
+// plucked notes that keep ringing under the next ones (a guitar played openly)
+static std::vector<float> ringingGuitar(const std::vector<int>& pitches, double step, double t0, double* end) {
+    std::vector<float> sig((size_t)(SR * (t0 + step * pitches.size() + 4.0)), 0.f);
+    for (size_t i = 0; i < pitches.size(); ++i) {
+        const double hz = midiToHz(pitches[i]);
+        const int s0 = (int)((t0 + i * step) * SR), len = (int)(step * 2.5 * SR);
+        for (int k = 0; k < len && s0 + k < (int)sig.size(); ++k) {
+            double v = 0;
+            for (int h = 1; h <= 10; ++h) v += std::sin(2 * M_PI * hz * h * k / SR + h) * std::exp(-k / SR * (1.2 + h * 0.6)) / h;
+            sig[(size_t)(s0 + k)] += (float)(0.35 * std::min(1.0, k / (0.002 * SR)) * v);
+        }
+    }
+    if (end) *end = t0 + step * pitches.size();
+    return sig;
+}
+
+// a sung line: one continuous voice, 70 ms glides between notes, vibrato
+static std::vector<float> sungLine(const std::vector<std::pair<int, double>>& notes, double t0) {
+    double total = t0;
+    for (auto& n : notes) total += n.second;
+    std::vector<float> sig((size_t)(SR * (total + 3.0)), 0.f);
+    double ph = 0.0, cur = notes[0].first;
+    int64_t pos = (int64_t)(t0 * SR);
+    for (auto& n : notes) {
+        const int len = (int)(n.second * SR);
+        for (int i = 0; i < len; ++i, ++pos) {
+            const double tt = i / SR, g = std::min(1.0, tt / 0.07);
+            const double pm = cur + (n.first - cur) * g + 0.25 * std::sin(2 * M_PI * 5.5 * pos / SR) * std::min(1.0, tt / 0.25);
+            ph += 2 * M_PI * midiToHz(pm) / SR;
+            sig[(size_t)pos] += (float)(0.25 * (std::sin(ph) + 0.5 * std::sin(2 * ph) + 0.35 * std::sin(3 * ph) + 0.15 * std::sin(4 * ph)));
+        }
+        cur = n.first;
+    }
+    const int64_t a = (int64_t)(t0 * SR);
+    for (int i = 0; i < 2000; ++i) { sig[(size_t)(a + i)] *= i / 2000.f; sig[(size_t)(pos - 1 - i)] *= i / 2000.f; }
+    return sig;
+}
+
+static void testListeningV8() {
+    std::printf("[v0.8 listening: notes ringing under the next, sung legato]\n");
+    {
+        const std::vector<int> mel = {57, 60, 64, 62, 60, 57, 64, 67, 69, 67, 64, 62};
+        auto sig = ringingGuitar(mel, 0.25, 0.3, nullptr);
+        auto s = starts(analyse(sig));
+        int right = 0;
+        for (size_t i = 0; i < mel.size(); ++i)
+            for (auto& e : s)
+                if (std::fabs(e.time / SR - (0.3 + i * 0.25)) < 0.03 && e.pitched && std::lround(e.pitch) == mel[i]) { ++right; break; }
+        std::printf("  12 plucked notes ringing into each other: %zu heard, %d with the right pitch\n", s.size(), right);
+        if (std::getenv("LPFD_V8_DEBUG")) { for (auto& e : s) std::printf("    %.3f %s%.1f\n", e.time / SR, e.pitched ? "" : "~", e.pitch); }
+        CHECK(s.size() <= mel.size() + 1 && right == (int)mel.size(), "ringing guitar: %zu heard, %d right", s.size(), right);
+    }
+    {
+        const std::vector<std::pair<int, double>> line = {{62, .45}, {64, .3}, {65, .6}, {64, .3}, {62, .9}, {60, .4}, {62, .8}};
+        auto sig = sungLine(line, 0.4);
+        auto s = starts(analyse(sig));
+        int right = 0, legato = 0;
+        for (auto& e : s) { legato += e.legato; }
+        double t = 0.4;
+        for (auto& n : line) {
+            for (auto& e : s) if (std::fabs(e.time / SR - t) < 0.12 && std::lround(e.pitch) == n.first) { ++right; break; }
+            t += n.second;
+        }
+        std::printf("  sung line of 7 notes (glides, vibrato): %zu notes heard, %d right, %d reached legato\n", s.size(), right, legato);
+        CHECK(s.size() == line.size() && right == (int)line.size() && legato == (int)line.size() - 1,
+              "sung line: %zu heard, %d right, %d legato", s.size(), right, legato);
+    }
+}
+
+static void testPhrasesV8() {
+    std::printf("[v0.8 phrases: articulation, endings, glides, chords, arpeggio]\n");
+    // articulation: a legato call gets legato answers, a detached call detached answers
+    auto joined = [](float durRatio, float& endsStable, int& total) {
+        Params p; p.source = 1; p.patience = 0.6f; p.interruption = 0.f; p.humanize = 0.5f; p.randomness = 0.1f; p.groove = 0.f;
+        p.channel = 2; p.scaleLock = 1.f;
+        Engine e = makeEngine(p);
+        std::vector<MIn> in;
+        const std::vector<std::vector<int>> calls = {{60, 62, 64, 65, 67, 65, 64, 62}, {64, 65, 67, 69, 67, 65, 64}, {67, 65, 64, 62, 64, 62, 60},
+                                                     {60, 64, 67, 72, 71, 67, 64}, {65, 64, 62, 60, 62, 64, 62}};
+        double t = 0.3;
+        for (auto& c : calls) {
+            for (int pch : c) { in.push_back({t, true, 1, pch, 90}); in.push_back({t + 0.3 * durRatio, false, 1, pch, 0}); t += 0.3; }
+            t += 4.5;
+        }
+        auto cap = runMidi(e, in, t + 2.0);
+        // answer notes (channel 2), in order: share joined to the next one; last of each answer: stable?
+        std::vector<std::pair<int64_t, int64_t>> notes;
+        std::vector<int> pitches;
+        for (size_t i = 0; i < cap.ev.size(); ++i) {
+            if (!cap.ev[i].on) continue;
+            int64_t off = -1;
+            for (size_t j = i + 1; j < cap.ev.size(); ++j) if (!cap.ev[j].on && cap.ev[j].pitch == cap.ev[i].pitch) { off = cap.ev[j].t; break; }
+            notes.push_back({cap.ev[i].t, off}); pitches.push_back(cap.ev[i].pitch);
+        }
+        int j = 0, n = 0, stable = 0, answers = 0;
+        for (size_t i = 0; i + 1 < notes.size(); ++i) {
+            const bool sameAnswer = notes[i + 1].first - notes[i].first < (int64_t)(1.5 * SR);
+            if (!sameAnswer) {
+                ++answers;
+                const int pc = pitches[i] % 12;
+                stable += pc == 0 || pc == 4 || pc == 7 || pc == 9 || pc == 5 || pc == 2;   // a chord tone of the moment, broadly
+                continue;
+            }
+            ++n;
+            if (notes[i].second >= notes[i + 1].first) ++j;
+        }
+        endsStable = answers ? (float)stable / answers : 0.f;
+        total = (int)notes.size();
+        return n ? (float)j / n : 0.f;
+    };
+    float st1 = 0, st2 = 0;
+    int n1 = 0, n2 = 0;
+    const float leg = joined(1.05f, st1, n1), det = joined(0.35f, st2, n2);
+    std::printf("  you play legato: %.0f %% of its notes joined (%d notes); detached: %.0f %% (%d notes)\n", leg * 100, n1, det * 100, n2);
+    CHECK(leg > 0.7f && det < 0.3f, "articulation: legato %.2f, detached %.2f", leg, det);
+
+    // glides: a sung (legato) line is answered with pitch bend slides, ending straight
+    {
+        Params p; p.patience = 0.6f; p.interruption = 0.f; p.humanize = 0.4f; p.bendRange = 12; p.groove = 0.f; p.fidelity = 0.8f;
+        Engine e = makeEngine(p);
+        auto sig = sungLine({{62, .45}, {64, .3}, {65, .6}, {64, .3}, {62, .9}}, 0.4);
+        auto cap = runEngine(e, sig);
+        int moved = 0;
+        for (auto& b : cap.bends) moved += b.v != 8192;
+        std::printf("  sung line answered with %zu notes and %d pitch bend steps\n", ons(cap).size(), moved);
+        CHECK(moved > 10 && !cap.bends.empty() && cap.bends.back().v == 8192, "glides: %d bend steps", moved);
+        std::string why;
+        CHECK(balanced(cap, why), "glides: %s", why.c_str());
+    }
+    // chords: with Chords up, notes sound together; you play chords: it answers chords
+    auto maxTogether = [](const Capture& cap) {
+        int cur = 0, best = 0;
+        for (auto& m : cap.ev) { cur += m.on ? 1 : -1; best = std::max(best, cur); }
+        return best;
+    };
+    {
+        Params p; p.source = 1; p.patience = 0.6f; p.interruption = 0.f; p.groove = 0.f; p.channel = 2; p.chords = 0.8f;
+        Engine e = makeEngine(p);
+        std::vector<MIn> in;
+        double t = 0.3;
+        for (int r = 0; r < 2; ++r)
+            for (auto& ch : std::vector<std::vector<int>>{{57, 60, 64}, {53, 57, 60}, {48, 52, 55, 60}, {55, 59, 62}}) {
+                for (int pch : ch) { in.push_back({t, true, 1, pch, 85}); in.push_back({t + 0.8, false, 1, pch, 0}); }
+                t += 0.9;
+            }
+        auto cap = runMidi(e, in, t + 14.0);
+        const int together = maxTogether(cap);
+        if (std::getenv("LPFD_V8_DEBUG")) for (auto& m : cap.ev) if (m.pitch == 67) std::printf("    %.3f %s ch%d p%d v%d\n", m.t / SR, m.on ? "on " : "off", m.ch, m.pitch, m.vel);
+        std::printf("  you play chords, Chords 80 %%: up to %d of its notes sound together\n", together);
+        CHECK(together >= 3, "chords: only %d together", together);
+        std::string why;
+        CHECK(balanced(cap, why), "chords: %s", why.c_str());
+        // arpeggio: the notes of its chords come one after the other
+        p.arpeggio = 1.f;
+        Engine e2 = makeEngine(p);
+        auto cap2 = runMidi(e2, in, t + 14.0);
+        auto o = ons(cap2);
+        int gaps = 0, simult = 0;
+        for (size_t i = 1; i < o.size(); ++i) { const double d = (o[i].t - o[i - 1].t) / SR; if (d < 0.005) ++simult; else if (d < 0.5) ++gaps; }
+        std::printf("  with Arpeggio 100 %%: %zu notes, %d struck together, %d one after the other\n", o.size(), simult, gaps);
+        CHECK(simult * 10 <= (int)o.size() && gaps > 5, "arpeggio: %d together of %zu", simult, o.size());
+    }
+}
+
+static void testEchoV8() {
+    std::printf("[v0.8 its own notes coming back]\n");
+    // MIDI loop on another channel, later than before (a send that changes the channel, big buffers)
+    {
+        Params p; p.source = 1; p.patience = 0.05f; p.interruption = 1.f; p.channel = 2;
+        Engine e = makeEngine(p);
+        Capture cap;
+        const int B = 256;
+        std::vector<float> z(B, 0.f);
+        std::vector<std::pair<int64_t, Midi>> later;
+        auto in = midiPhrase(0.2, {60, 64, 67, 72, 67, 64}, 0.5, 0.3);
+        size_t next = 0;
+        for (int64_t pos = 0; pos < (int64_t)(SR * 6); pos += B) {
+            while (next < in.size() && (int64_t)(in[next].t * SR) < pos + B) {
+                const MIn& m = in[next++];
+                e.addMidiInput((int)std::max<int64_t>(0, (int64_t)(m.t * SR) - pos), m.on, m.ch, m.pitch, m.vel);
+            }
+            for (auto it = later.begin(); it != later.end();)
+                if (it->first < pos + B) { e.addMidiInput((int)std::max<int64_t>(0, it->first - pos), it->second.on, 5, it->second.pitch, it->second.vel); it = later.erase(it); }
+                else ++it;
+            const size_t before = cap.ev.size();
+            cap.base = pos;
+            e.process(z.data(), B, Transport{}, cap);
+            for (size_t i = before; i < cap.ev.size(); ++i) later.push_back({cap.ev[i].t + (int64_t)(0.15 * SR), cap.ev[i]});   // back 150 ms later, channel 5
+        }
+        std::vector<TimelineEvent> tl(Timeline::kSize);
+        tl.resize((size_t)e.timeline().read(tl.data(), (int)tl.size()));
+        int you = 0;
+        for (auto& t : tl) you += t.kind == TimelineEvent::PlayerOn;
+        std::printf("  6 notes played, its answers come back on channel 5 after 150 ms: %d notes in You, %u recognised as its own\n", you, e.selfHeardCount());
+        CHECK(you == 6 && e.selfHeardCount() >= 6, "MIDI echo: %d in You, %u own", you, e.selfHeardCount());
+    }
+    // audio: its synth reaching the mic
+    {
+        Params p; p.patience = 0.6f; p.interruption = 0.f; p.groove = 0.f;
+        Engine e = makeEngine(p);
+        std::vector<float> sig((size_t)(SR * 12.0), 0.f);
+        for (auto& n : melody(0.3, 6, 0.3, 0.25, {57, 60, 64, 62, 60, 57})) addTone(sig, n);
+        Capture cap;
+        const int B = 256;
+        for (int64_t pos = 0; pos + B <= (int64_t)sig.size(); pos += B) {
+            const size_t before = cap.ev.size();
+            cap.base = pos;
+            e.process(sig.data() + pos, B, Transport{}, cap);
+            for (size_t i = before; i < cap.ev.size(); ++i)
+                if (cap.ev[i].on) addTone(sig, {cap.ev[i].t / SR + 0.02, 0.2, midiToHz(cap.ev[i].pitch), 0.25});   // heard 20 ms later
+        }
+        std::printf("  its synth heard by the mic: %u of its notes recognised as its own, %zu notes in memory for 6 played\n",
+                    e.selfHeardCount(), (size_t)e.memorySize());
+        CHECK(e.selfHeardCount() >= 3 && e.memorySize() <= 6, "audio echo: %u own, %zu in memory", e.selfHeardCount(), (size_t)e.memorySize());
+    }
+}
+
 int main() {
     if (const char* n = std::getenv("LPFD_FUZZ_SEEDS")) {   // extra fuzzing: LPFD_FUZZ_SEEDS=200
         for (uint32_t sd = 1; sd <= (uint32_t)std::atoi(n); ++sd) testNoAllocAndFuzz(sd);
@@ -1363,6 +1581,9 @@ int main() {
     testTimelineMidiV7();
     testScaleV7();
     testRhythmV7();
+    testListeningV8();
+    testPhrasesV8();
+    testEchoV8();
     testNoAllocAndFuzz();
     std::printf("\n%d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;

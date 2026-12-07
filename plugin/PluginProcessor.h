@@ -52,6 +52,8 @@ public:
     std::atomic<float> uiPulseBpm{0.f}, uiAttackDb{-120.f};
     std::atomic<int> uiPulseDiv{2}, uiAnswerScale{0};
     std::atomic<bool> uiPlayingAlong{false};
+    std::atomic<uint32_t> uiSelfHeard{0};
+    std::atomic<float> uiSelfHeardAgo{1e9f};
     std::atomic<int> uiKeyRoot{-1}, uiScale{0}, uiChordRoot{-1}, uiChord{0};
     std::atomic<int> uiPhase{0}, uiHeardInPhrase{0}, uiEventsNeeded{1};
     std::atomic<float> uiWaitProgress{0.f}, uiWaitRemaining{0.f}, uiSilenceWait{1.f};
