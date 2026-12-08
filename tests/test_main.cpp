@@ -252,12 +252,13 @@ static void testExpressive() {
     }
 }
 
+static uint32_t g_seed = 9;
 static void testRobustness() {
     std::printf("[quiet playing, background noise, 48/96 kHz]\n");
     std::vector<int> pitches = {55, 59, 62, 66, 64, 60, 57, 52};
     for (double amp : {0.3, 0.02}) {
         std::vector<float> sig((size_t)(SR * 2.5), 0.f);
-        addNoise(sig, 0.0, 2.5, amp * 0.03, true, 9);   // ~ -30 dB below the notes
+        addNoise(sig, 0.0, 2.5, amp * 0.03, true, g_seed);   // ~ -30 dB below the notes
         for (auto& n : melody(0.1, 8, 0.25, 0.2, pitches, amp)) addTone(sig, n);
         AnalyzerSettings st;
         st.gateDb = amp > 0.1 ? -32.f : -55.f;   // gate set just above the room noise
@@ -1585,6 +1586,8 @@ static void testEchoV8() {
 }
 
 int main() {
+    // quiet playing over other noise draws: LPFD_ROBUST_SEEDS=150
+    if (const char* sd = std::getenv("LPFD_ROBUST_SEEDS")) { int bad = 0; for (g_seed = 1; g_seed <= (uint32_t)std::atoi(sd); ++g_seed) { int f0 = g_fail; testRobustness(); bad += g_fail > f0; } std::printf("ROB bad %d\n", bad); return 0; }
     std::setvbuf(stdout, nullptr, _IONBF, 0);   // a crash then shows where it happened
     if (const char* n = std::getenv("LPFD_FUZZ_SEEDS")) {   // extra fuzzing: LPFD_FUZZ_SEEDS=200
         for (uint32_t sd = 1; sd <= (uint32_t)std::atoi(n); ++sd) testNoAllocAndFuzz(sd);

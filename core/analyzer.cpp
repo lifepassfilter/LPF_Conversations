@@ -281,7 +281,7 @@ void Analyzer::onsetAnalysis(int64_t frameEnd, bool& onset) {
     const bool fluxHit = flux > thresh && prevFlux_ <= thresh;
     // crossing the gate counts as an attack only if the level had really dropped below it
     // since the last one: a chord fading around the gate (its notes beat) must not chatter
-    if (slowDb_ < settings_.gateDb - 6.f) gateArmed_ = true;
+    if (slowDb_ < settings_.gateDb - 3.f) gateArmed_ = true;
     const bool gateHit = gateArmed_ && prevLevelDb_ < settings_.gateDb && levelDb_ >= settings_.gateDb + 3.f;
     float minRecent = 1e9f;
     for (float l : slowHist_) minRecent = std::min(minRecent, l);
