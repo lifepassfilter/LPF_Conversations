@@ -199,7 +199,7 @@ void Analyzer::reset() {
     prevFlux_ = 0.f; lastOnset_ = -1000000;
     levelDb_ = prevLevelDb_ = -120.f;
     std::fill(slowHist_, slowHist_ + 8, -120.f);
-    levelPos_ = 0; slowDb_ = -120.f; candTime_ = -1;
+    levelPos_ = 0; slowDb_ = -120.f; candTime_ = -1; gateArmed_ = true;
     std::fill(centHist_, centHist_ + 8, 0.f); centPos_ = 0; candCentroid_ = 0.f; centSmooth_ = 0.f;
     noteState_ = Idle; pendCount_ = 0; deviateCount_ = 0;
     lastActive_ = -1000000; numEvents_ = 0;
@@ -279,7 +279,10 @@ void Analyzer::onsetAnalysis(int64_t frameEnd, bool& onset) {
 
     const bool loud = levelDb_ > settings_.gateDb;
     const bool fluxHit = flux > thresh && prevFlux_ <= thresh;
-    const bool gateHit = prevLevelDb_ < settings_.gateDb && levelDb_ >= settings_.gateDb + 3.f;
+    // crossing the gate counts as an attack only if the level had really dropped below it
+    // since the last one: a chord fading around the gate (its notes beat) must not chatter
+    if (slowDb_ < settings_.gateDb - 6.f) gateArmed_ = true;
+    const bool gateHit = gateArmed_ && prevLevelDb_ < settings_.gateDb && levelDb_ >= settings_.gateDb + 3.f;
     float minRecent = 1e9f;
     for (float l : slowHist_) minRecent = std::min(minRecent, l);
     const bool spaced = (frameEnd - lastOnset_) > minIoi;
@@ -299,12 +302,17 @@ void Analyzer::onsetAnalysis(int64_t frameEnd, bool& onset) {
         if (candTime_ >= 0) {
             // re-plucking the same note at the same loudness: no level rise, but the sound
             // gets brighter again (the high partials had faded). Vibrato does not do that.
-            const bool brighter = flatness_ < 0.4f && candCentroid_ > 0.f && centSmooth_ > 1.35f * candCentroid_;
-            if (slowDb_ - candBase_ > 2.f || brighter) { onset = loud; candOnsetTime_ = candTime_; candTime_ = -1; }
+            // Not for chords: their notes beat, and the brightness swings with it.
+            const bool single = notePitched_ && poly_ < 2.5f;
+            const bool brighter = single && flatness_ < 0.4f && candCentroid_ > 0.f && centSmooth_ > 1.35f * candCentroid_;
+            // a chord or a pad: its notes beat against each other, so the level wobbles by a dB
+            // or two on its own; a new strike must rise more than that
+            const float rise = single ? 2.f : 3.f;
+            if (slowDb_ - candBase_ > rise || brighter) { onset = loud; candOnsetTime_ = candTime_; candTime_ = -1; }
             else if (++candHops_ > 6) candTime_ = -1;
         }
     }
-    if (onset) lastOnset_ = frameEnd;
+    if (onset) { lastOnset_ = frameEnd; gateArmed_ = false; }
 
     centSmooth_ += 0.4f * (centroid_ - centSmooth_);
     centHist_[centPos_] = centSmooth_;

@@ -120,6 +120,7 @@ private:
     float prevFlux_ = 0.f;
     int64_t lastOnset_ = -1000000;
     float levelDb_ = -120.f, prevLevelDb_ = -120.f;
+    bool gateArmed_ = true;      // the level went well below the gate since the last attack
     float slowDb_ = -120.f;      // RMS over ~23 ms, steady even for low notes
     float slowHist_[8];
     int levelPos_ = 0;

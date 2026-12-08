@@ -176,6 +176,7 @@ Fonts: Atkinson Hyperlegible and Space Mono (SIL Open Font License, `assets/font
 - Expression: A held note of 1.5 s gets an answer held 1.51 s. A bend of +0.6 semitone is followed to +0.56; a MIDI pitch wheel to +1 semitone to +0.99.
 - Bright: whistles from 2.5 to 9 kHz accurate to ±0.2 semitone, note confirmed in ~7 ms. A 14-note trill of 30 ms notes fully heard (Instrument mode hears only 9). A 2 → 4 kHz glide followed as 7 rising notes.
 - MIDI: reflex answer in the same block as the incoming note (0 ms). Held C-E-G-Bb recognised as C7. MIDI loop without self-dialogue. Channel filter, audio + MIDI mix, waits for keys to be released in listening mode. MIDI thru checked in a VST3 host.
+- Held chords (4 chords of 4 s, piano or a detuned synth pad): one attack each (v0.8.0 heard up to 8 per chord as their notes beat, and answered every one).
 - Strummed chords recognised: C, Am, G7, Fmaj7, plus a C → G change. Am7 arpeggio recognised. Scales recognised: D dorian, A harmonic minor, minor pentatonic.
 - Passes pluginval (strictness 10, editor included). MIDI output checked in a VST3 host.
 

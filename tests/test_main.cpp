@@ -1373,6 +1373,38 @@ static std::vector<float> sungLine(const std::vector<std::pair<int, double>>& no
     return sig;
 }
 
+// v0.8.1: a held chord (piano, or a detuned synth pad) is one attack, not a stream of them
+static void testHeldChordsV81() {
+    std::printf("[v0.8.1 held chords: one attack each, no stream of notes]\n");
+    const int chords[4][5] = {{48, 55, 60, 64, -1}, {45, 52, 57, 60, -1}, {43, 50, 55, 59, 65}, {41, 48, 53, 57, -1}};
+    for (int kind = 0; kind < 2; ++kind) {
+        std::vector<float> sig((size_t)(SR * 19.0), 0.f);
+        for (int c = 0; c < 4; ++c) {
+            const size_t i0 = (size_t)((0.3 + 4.5 * c) * SR);
+            for (size_t i = 0; i < (size_t)(4.0 * SR); ++i) {
+                const double t = i / SR;
+                double y = 0.0;
+                for (int k = 0; k < 5 && chords[c][k] > 0; ++k) {
+                    const double f = 440.0 * std::pow(2.0, (chords[c][k] - 69) / 12.0);
+                    if (kind == 0) {   // piano-like: partials decaying, the high ones faster
+                        for (int h = 1; h <= 7; ++h) y += std::sin(2 * M_PI * f * h * t) / std::pow(h, 1.3) * std::exp(-t * (0.8 + 0.4 * h));
+                    } else {           // pad: two saws detuned by +-0.1 semitone, so the notes beat
+                        for (double dt : {-0.1, 0.1}) {
+                            const double fd = f * std::pow(2.0, dt / 12.0);
+                            y += 0.3 * (2.0 * std::fmod(fd * t, 1.0) - 1.0);
+                        }
+                    }
+                }
+                const double env = kind == 0 ? 1.0 : std::min(1.0, t / 0.05) * std::min(1.0, (4.0 - t) / 0.1);
+                sig[i0 + i] += (float)(0.06 * y * env);
+            }
+        }
+        const size_t n = starts(analyse(sig)).size();
+        std::printf("  %s: 4 chords held 4 s -> %zu attacks heard\n", kind == 0 ? "piano" : "detuned pad", n);
+        CHECK(n >= 4 && n <= 6, "%s: %zu attacks for 4 held chords", kind == 0 ? "piano" : "detuned pad", n);
+    }
+}
+
 static void testListeningV8() {
     std::printf("[v0.8 listening: notes ringing under the next, sung legato]\n");
     {
@@ -1583,6 +1615,7 @@ int main() {
     testScaleV7();
     testRhythmV7();
     testListeningV8();
+    testHeldChordsV81();
     testPhrasesV8();
     testEchoV8();
     testNoAllocAndFuzz();
