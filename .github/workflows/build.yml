@@ -121,7 +121,8 @@ jobs:
             LPF-Conversations-${{ matrix.name }}.zip
             SHA256SUMS-${{ matrix.name }}.txt
 
-      # If something fails, attach the log to the release so it can be read without signing in.
+      # If something fails, attach the log to a "ci-logs" pre-release so it can be read without
+      # signing in (a pre-release is never "latest": download links are not affected).
       - name: Attach failure log
         if: failure() && matrix.name != 'Linux' && github.ref == 'refs/heads/main'
         shell: bash
@@ -129,5 +130,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           V=$(sed -n 's/^project(LPFConversations VERSION \([0-9.]*\).*/\1/p' CMakeLists.txt)
-          tail -c 200000 ci-log.txt > "ci-log-${{ matrix.name }}.txt" || echo "no log" > "ci-log-${{ matrix.name }}.txt"
-          gh release upload "v$V" "ci-log-${{ matrix.name }}.txt" --clobber -R "$GITHUB_REPOSITORY" || true
+          F="ci-log-${{ matrix.name }}.txt"
+          { echo "v$V ${GITHUB_SHA::7}"; tail -c 200000 ci-log.txt 2>/dev/null || echo "no log"; } > "$F"
+          gh release view ci-logs -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 || \
+            gh release create ci-logs -R "$GITHUB_REPOSITORY" --prerelease --title "CI logs" --notes "Logs of the last failed build per platform." --target "$GITHUB_SHA" || true
+          gh release upload ci-logs "$F" --clobber -R "$GITHUB_REPOSITORY" || true
