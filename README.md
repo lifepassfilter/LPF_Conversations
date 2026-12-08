@@ -34,7 +34,7 @@ Formats: VST3, AU (macOS), Standalone. The plugin passes audio through untouched
 
 ## Install
 
-Download the archive for your system from the latest release: https://github.com/antoinensl/LPF_Conversations/releases/latest
+Download the archive for your system from the latest release: https://github.com/lifepassfilter/LPF_Conversations/releases/latest
 
 **What's in the archive**
 
@@ -146,7 +146,7 @@ ctest --test-dir build -C Release
 
 JUCE 8 is downloaded automatically (or use `-DLPFD_JUCE_DIR=/path/to/JUCE`). On Mac the build is universal (Apple Silicon and Intel). The plugins end up in `build/LPFConversations_artefacts/Release/`.
 
-The GitHub Actions workflow (`.github/workflows/build.yml`) builds for macOS, Windows and Linux and runs the tests; releases contain the macOS and Windows builds only (the Linux build is used for testing). On every push to main it publishes (or updates) the release `v<version>`, with the version number read from `CMakeLists.txt` (`project(LPFConversations VERSION …)`): to ship a new version, bump that number. The binaries are not signed (see "Install").
+The GitHub Actions workflow (`.github/workflows/build.yml`) builds for macOS, Windows and Linux and runs the tests; releases contain the macOS and Windows builds only (the Linux build is used for testing). On every push to main, each platform publishes its zip to the release `v<version>` as soon as it is built (Windows does not wait for macOS), with the version number read from `CMakeLists.txt` (`project(LPFConversations VERSION …)`): to ship a new version, bump that number. The binaries are not signed (see "Install").
 
 Extra fuzzing: `LPFD_FUZZ_SEEDS=40 ./build/lpfd_tests` runs the fuzz test with 40 random seeds.
 

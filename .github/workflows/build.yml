@@ -28,6 +28,10 @@ jobs:
             name: Linux
             # Linux: built and tested only, not released
     runs-on: ${{ matrix.os }}
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
@@ -72,40 +76,33 @@ jobs:
           name: LPF-Conversations-${{ matrix.name }}
           path: LPF-Conversations-${{ matrix.name }}.zip
 
-  # One release per version: the tag v<version> (from CMakeLists.txt) is created here,
-  # so a push to main is enough to publish.
-  release:
-    needs: build
-    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
-    runs-on: ubuntu-22.04
-    permissions:
-      contents: write
-      id-token: write
-      attestations: write
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-
+      # Each platform publishes as soon as it is built, so Windows does not wait for a macOS runner.
+      # One release per version: the tag v<version> (from CMakeLists.txt) is created by the first one.
       - name: Version
         id: ver
+        if: matrix.name != 'Linux' && github.ref == 'refs/heads/main'
+        shell: bash
         run: |
           V=$(sed -n 's/^project(LPFConversations VERSION \([0-9.]*\).*/\1/p' CMakeLists.txt)
           echo "version=$V" >> "$GITHUB_OUTPUT"
           echo "Version $V"
 
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          path: dist
-          merge-multiple: true
-
-      - name: Checksums
-        run: cd dist && sha256sum *.zip | tee SHA256SUMS.txt
+      - name: Checksum
+        if: steps.ver.outcome == 'success'
+        shell: bash
+        run: |
+          F=LPF-Conversations-${{ matrix.name }}.zip
+          if command -v sha256sum >/dev/null; then sha256sum "$F"; else shasum -a 256 "$F"; fi | tee "SHA256SUMS-${{ matrix.name }}.txt"
 
       - name: Build provenance attestation
+        if: steps.ver.outcome == 'success'
         uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
         with:
-          subject-path: dist/*.zip
+          subject-path: LPF-Conversations-${{ matrix.name }}.zip
 
-      - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
+      - name: Publish
+        if: steps.ver.outcome == 'success'
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
           tag_name: v${{ steps.ver.outputs.version }}
           name: Conversations v${{ steps.ver.outputs.version }}
@@ -113,9 +110,10 @@ jobs:
           make_latest: true
           body: |
             VST3, AU (macOS) and Standalone plugin, plus the command-line tool.
+            Each platform is added as soon as it is built: if a zip is missing, it is on its way.
             Unsigned binaries: see "Install" in the README (macOS quarantine, Windows unblock).
-            Verify a download: gh attestation verify <file>.zip -R lifepassfilter/LPF_Conversations (checksums in SHA256SUMS.txt).
+            Verify a download: gh attestation verify <file>.zip -R lifepassfilter/LPF_Conversations (checksums in SHA256SUMS-<platform>.txt).
             The README also covers routing in Reaper, Ableton Live and the standalone app.
           files: |
-            dist/*.zip
-            dist/SHA256SUMS.txt
+            LPF-Conversations-${{ matrix.name }}.zip
+            SHA256SUMS-${{ matrix.name }}.txt
