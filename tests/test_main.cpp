@@ -1553,6 +1553,7 @@ static void testEchoV8() {
 }
 
 int main() {
+    std::setvbuf(stdout, nullptr, _IONBF, 0);   // a crash then shows where it happened
     if (const char* n = std::getenv("LPFD_FUZZ_SEEDS")) {   // extra fuzzing: LPFD_FUZZ_SEEDS=200
         for (uint32_t sd = 1; sd <= (uint32_t)std::atoi(n); ++sd) testNoAllocAndFuzz(sd);
         std::printf("\n%d passed, %d failed\n", g_pass, g_fail);
