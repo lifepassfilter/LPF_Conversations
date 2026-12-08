@@ -219,6 +219,7 @@ void DialogueProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::Mid
     inNotes.clear();
     for (const auto m : midi) {
         const auto msg = m.getMessage();
+        if (msg.isNoteOn()) uiMidiNotesIn.fetch_add(1);   // (the listening screen: is MIDI coming in?)
         if ((msg.isNoteOn() || msg.isNoteOff()) && inNotes.size() < inNotes.capacity())
             inNotes.push_back({m.samplePosition, msg.isNoteOn(), msg.getChannel(), msg.getNoteNumber(),
                                (int)msg.getVelocity()});
@@ -324,6 +325,7 @@ void DialogueProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::Mid
     uiSelfHeard.store(engine.selfHeardCount());
     uiChordSize.store(engine.secondsSinceChord() < 1.5 ? engine.lastChordSize() : 0);
     uiSelfHeardAgo.store((float)engine.secondsSinceSelfHeard());
+    uiChordsHeard.store(engine.chordsHeard());
 }
 
 void DialogueProcessor::processBlockBypassed(juce::AudioBuffer<float>&, juce::MidiBuffer& midi) {
