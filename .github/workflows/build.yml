@@ -43,13 +43,16 @@ jobs:
             libxcursor-dev libxext-dev libfreetype-dev libfontconfig1-dev
 
       - name: Configure
-        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+        shell: bash
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release 2>&1 | tee -a ci-log.txt; exit ${PIPESTATUS[0]}
 
       - name: Build
-        run: cmake --build build --config Release --parallel
+        shell: bash
+        run: cmake --build build --config Release --parallel 2>&1 | tee -a ci-log.txt; exit ${PIPESTATUS[0]}
 
       - name: Tests
-        run: ctest --test-dir build -C Release --output-on-failure
+        shell: bash
+        run: ctest --test-dir build -C Release --output-on-failure 2>&1 | tee -a ci-log.txt; exit ${PIPESTATUS[0]}
 
       - name: Package
         if: matrix.name != 'Linux'
@@ -117,3 +120,14 @@ jobs:
           files: |
             LPF-Conversations-${{ matrix.name }}.zip
             SHA256SUMS-${{ matrix.name }}.txt
+
+      # If something fails, attach the log to the release so it can be read without signing in.
+      - name: Attach failure log
+        if: failure() && matrix.name != 'Linux' && github.ref == 'refs/heads/main'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          V=$(sed -n 's/^project(LPFConversations VERSION \([0-9.]*\).*/\1/p' CMakeLists.txt)
+          tail -c 200000 ci-log.txt > "ci-log-${{ matrix.name }}.txt" || echo "no log" > "ci-log-${{ matrix.name }}.txt"
+          gh release upload "v$V" "ci-log-${{ matrix.name }}.txt" --clobber -R "$GITHUB_REPOSITORY" || true
