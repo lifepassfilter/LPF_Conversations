@@ -898,6 +898,7 @@ private:
             switch (e.kind) {
             case lpfd::TimelineEvent::PlayerOn: openYou[e.pitch] = t; velYou[e.pitch] = e.vel; break;
             case lpfd::TimelineEvent::PlayerOff:
+                if (e.vel == 255) { openYou[e.pitch] = -1; break; }   // the note first shown for a chord: replaced by its notes
                 if (openYou[e.pitch] >= 0) { yn.push_back({openYou[e.pitch], t, e.pitch, velYou[e.pitch]}); openYou[e.pitch] = -1; }
                 break;
             case lpfd::TimelineEvent::AnswerOn: openHim[e.pitch] = t; velHim[e.pitch] = e.vel; break;
@@ -1051,7 +1052,9 @@ private:
             ui::text(g, v, c.withTrimmedTop(46).withHeight(32), L.mono(v.length() > 9 ? 15.f : 20.f), p.fg);
         };
         const bool src = getParam(proc, "source") >= 0.5f;
-        cell(read.removeFromLeft(76), "Note", hearing && pitch > 0.f ? noteName(juce::roundToInt(pitch)) : (src ? juce::String("MIDI") : "---"), true);
+        const int chordSize = proc.uiChordSize.load();   // a chord by ear: how many notes
+        if (chordSize >= 2) cell(read.removeFromLeft(76), "Notes", juce::String(chordSize), true);
+        else cell(read.removeFromLeft(76), "Note", hearing && pitch > 0.f ? noteName(juce::roundToInt(pitch)) : (src ? juce::String("MIDI") : "---"), true);
         cell(read.removeFromLeft(166), "Scale", ui::upper(keyText(keyRoot, scaleType)), true);
         cell(read.removeFromLeft(72), "Chord", chordText(chordRoot, chordType), true);
         {

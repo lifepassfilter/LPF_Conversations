@@ -8,7 +8,8 @@
 namespace lpfd {
 
 struct HeardEvent {
-    enum Type : uint8_t { Start, End } type = Start;
+    // Chord: the notes of the attack at `time` (a Start sent earlier), heard ~0.1 s after it
+    enum Type : uint8_t { Start, End, Chord } type = Start;
     int64_t time = 0;        // sample time of the attack (Start) or release (End)
     int64_t commitTime = 0;  // sample time at which the analyser was sure (>= time)
     float pitch = 60.f;      // MIDI pitch: detected, or derived from brightness if !pitched
@@ -18,6 +19,9 @@ struct HeardEvent {
     float flatness = 0.f;    // 0 = tonal, 1 = noise
     bool midi = false;       // came from MIDI input (exact), not from the ears
     bool legato = false;     // reached without a new attack (legato, slide, glide)
+    static constexpr int kMaxNotes = 6;
+    uint8_t numNotes = 0;    // Chord: how many notes sound together (2..6)
+    float notes[kMaxNotes] = {};   // Chord: their MIDI pitches, low to high
 };
 
 struct AnalyzerSettings {
@@ -70,6 +74,12 @@ private:
     int64_t prevStart_ = -1000000000, noteStart_ = -1000000000;
     bool pendLegato_ = false;
     float poly_ = 1.f;       // how many notes sound together, smoothed (from the chroma)
+    // several notes at once: harmonic sums over the spectral peaks, the strongest note
+    // taken out each time (after Klapuri 2006). Returns how many notes, low to high.
+    // beforeBack: how many samples back the attack is (what rang before it is left out)
+    int multiPitch(float* notes, int maxNotes, int beforeBack);
+    int64_t chordAt_ = -1, chordFor_ = -1;   // when to listen for the notes of the attack at chordFor_
+    std::vector<float> mpAmp_, mpFreq_, mpRes_, mpBefore_;   // spectral peaks: amplitude, frequency (Hz); residual
 public:
     float polyphony() const { return poly_; }
 private:

@@ -322,6 +322,7 @@ void DialogueProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::Mid
     uiAttackDb.store(engine.lastAttackDb());
     uiAnswerScale.store((int)engine.answerScaleMask());
     uiSelfHeard.store(engine.selfHeardCount());
+    uiChordSize.store(engine.secondsSinceChord() < 1.5 ? engine.lastChordSize() : 0);
     uiSelfHeardAgo.store((float)engine.secondsSinceSelfHeard());
 }
 

@@ -1406,6 +1406,108 @@ static void testHeldChordsV81() {
     }
 }
 
+static int popcount16(uint16_t m) { int c = 0; for (; m; m &= m - 1) ++c; return c; }
+// v0.9: chords heard note by note
+static std::vector<float> chordTones(const std::vector<std::vector<int>>& chords, int timbre, double every, double dur, uint32_t seed) {
+    std::mt19937 rng(seed);
+    std::uniform_real_distribution<double> u(0.0, 1.0);
+    std::vector<float> sig((size_t)(SR * (every * chords.size() + dur + 0.5)), 0.f);
+    for (size_t c = 0; c < chords.size(); ++c)
+        for (size_t k = 0; k < chords[c].size(); ++k) {
+            const double t0 = 0.3 + every * c + (timbre == 1 ? 0.012 * k : 0.0);   // guitar: strummed
+            const double f = midiToHz(chords[c][k]), amp = 0.7 + 0.3 * u(rng), pick = 0.13 + 0.1 * u(rng);
+            double ph[25];
+            for (double& x : ph) x = u(rng) * 6.28;
+            const size_t i0 = (size_t)(t0 * SR);
+            for (size_t i = 0; i < (size_t)(dur * SR) && i0 + i < sig.size(); ++i) {
+                const double t = i / SR;
+                double y = 0.0;
+                for (int h = 1; h <= 24; ++h) {
+                    if (timbre == 0) {   // piano-like: slightly stretched partials, the high ones die first
+                        if (h > 13) break;
+                        const double fh = f * h * std::sqrt(1.0 + 0.0004 * h * h);
+                        y += std::sin(2 * M_PI * fh * t + ph[h]) / std::pow(h, 1.1) * std::exp(-t * (0.6 + 0.35 * h));
+                    } else {             // plucked string: the pick position shapes the partials
+                        y += std::fabs(std::sin(M_PI * h * pick)) / h * std::sin(2 * M_PI * f * h * t + ph[h]) * std::exp(-t * (1.0 + 0.5 * h));
+                    }
+                }
+                sig[i0 + i] += (float)(0.04 * amp * y);
+            }
+        }
+    return sig;
+}
+
+static void testPolyphonyV9() {
+    std::printf("[v0.9 chords heard note by note]\n");
+    const std::vector<std::vector<int>> voicings = {{48, 52, 55}, {45, 52, 57, 60, 64}, {43, 47, 50, 55, 59}, {50, 57, 62, 65}, {41, 48, 53, 57, 60},
+                                                    {40, 47, 52, 56, 59, 64}, {57, 60, 64}, {60, 64, 67, 71}, {52, 55, 59, 62}, {55, 59, 62, 65},
+                                                    {62, 65, 69, 72}, {48, 55, 64}, {53, 57, 60, 64}, {43, 47, 50, 53, 55}};
+    for (int timbre = 0; timbre < 2; ++timbre) {
+        for (int legato = 0; legato < 2; ++legato) {
+            // apart (each chord dies away), or one into the next (the last one still rings)
+            const double every = legato ? 1.0 : 1.4, dur = legato ? 2.2 : 1.1;
+            auto ev = analyse(chordTones(voicings, timbre, every, dur, 7 + timbre));
+            double rec = 0, prec = 0;
+            int found = 0;
+            for (size_t c = 0; c < voicings.size(); ++c) {
+                const int64_t t = (int64_t)((0.3 + every * c) * SR);
+                const HeardEvent* ch = nullptr;
+                for (auto& e : ev) if (e.type == HeardEvent::Chord && std::llabs(e.time - t) < (int64_t)(0.08 * SR)) { ch = &e; break; }
+                if (std::getenv("LPFD_POLY_DEBUG")) {
+                    std::printf("    %zu:", c); for (int m : voicings[c]) std::printf(" %d", m); std::printf(" ->");
+                    if (ch) for (int i = 0; i < ch->numNotes; ++i) std::printf(" %.1f", ch->notes[i]);
+                    int st = 0; for (auto& e : ev) st += e.type == HeardEvent::Start && e.time > t - (int64_t)(0.1 * SR) && e.time < t + (int64_t)(every * SR) - (int64_t)(0.1 * SR);
+                    std::printf("  (%d attacks)\n", st);
+                }
+                if (!ch) continue;
+                ++found;
+                uint16_t truth = 0, got = 0;
+                for (int m : voicings[c]) truth |= (uint16_t)(1 << (m % 12));
+                for (int i = 0; i < ch->numNotes; ++i) got |= (uint16_t)(1 << (((int)std::lround(ch->notes[i]) % 12 + 12) % 12));
+                rec += (double)popcount16(truth & got) / popcount16(truth);
+                prec += (double)popcount16(truth & got) / std::max(1, popcount16(got));
+            }
+            rec /= voicings.size(); prec /= voicings.size();
+            std::printf("  %s chords %s: %d/%zu heard as chords, %.0f %% of their notes found, %.0f %% of the notes found right\n",
+                        timbre ? "strummed" : "piano", legato ? "ringing into each other" : "apart", found, voicings.size(), 100 * rec, 100 * prec);
+            CHECK(rec >= 0.9 && prec >= 0.88, "%s chords %s: recall %.2f precision %.2f", timbre ? "strummed" : "piano",
+                  legato ? "legato" : "apart", rec, prec);
+        }
+    }
+    // single notes, and a melody whose notes ring into each other: no chords
+    {
+        std::vector<std::vector<int>> singles;
+        for (int m : {40, 45, 48, 52, 55, 57, 60, 62, 64, 67, 69, 72, 76, 79}) singles.push_back({m});
+        int chords = 0, n = 0;
+        for (int timbre = 0; timbre < 2; ++timbre) {
+            for (auto& e : analyse(chordTones(singles, timbre, 1.2, 1.0, 3))) chords += e.type == HeardEvent::Chord;
+            for (auto& e : analyse(chordTones(singles, timbre, 0.3, 1.0, 4))) chords += e.type == HeardEvent::Chord;   // ringing melody
+            n += 2 * (int)singles.size();
+        }
+        std::printf("  single notes and ringing melodies: %d chords heard in %d notes\n", chords, n);
+        CHECK(chords * 15 <= n, "single notes: %d chords in %d notes", chords, n);
+    }
+    // the engine: chords by ear go to the timeline note by note, and are answered with chords
+    {
+        Params p; p.source = 0; p.patience = 0.6f; p.interruption = 0.f; p.groove = 0.f; p.channel = 1;
+        Engine e = makeEngine(p);
+        const std::vector<std::vector<int>> prog = {{48, 52, 55, 60}, {45, 52, 57, 60, 64}, {41, 48, 53, 57}, {43, 47, 50, 55, 59}};
+        auto sig = chordTones(prog, 0, 1.0, 1.0, 11);
+        auto cap = runEngine(e, sig);
+        std::vector<TimelineEvent> tl(2048);
+        tl.resize((size_t)e.timeline().read(tl.data(), (int)tl.size()));
+        int youOn = 0;
+        for (auto& t : tl) youOn += t.kind == TimelineEvent::PlayerOn;
+        int cur = 0, together = 0;
+        for (auto& m : cap.ev) { cur += m.on ? 1 : -1; together = std::max(together, cur); }
+        std::printf("  4 piano chords: %u heard as chords, %d notes on the timeline, answered with up to %d notes together\n",
+                    e.chordsHeard(), youOn, together);
+        CHECK(e.chordsHeard() == 4 && youOn >= 12 && together >= 3, "engine chords: %u chords, %d notes, %d together", e.chordsHeard(), youOn, together);
+        std::string why;
+        CHECK(balanced(cap, why), "engine chords: %s", why.c_str());
+    }
+}
+
 static void testListeningV8() {
     std::printf("[v0.8 listening: notes ringing under the next, sung legato]\n");
     {
@@ -1586,6 +1688,7 @@ static void testEchoV8() {
 }
 
 int main() {
+    if (std::getenv("LPFD_ONLY_POLY")) { testPolyphonyV9(); std::printf("\n%d passed, %d failed\n", g_pass, g_fail); return g_fail ? 1 : 0; }
     // quiet playing over other noise draws: LPFD_ROBUST_SEEDS=150
     if (const char* sd = std::getenv("LPFD_ROBUST_SEEDS")) { int bad = 0; for (g_seed = 1; g_seed <= (uint32_t)std::atoi(sd); ++g_seed) { int f0 = g_fail; testRobustness(); bad += g_fail > f0; } std::printf("ROB bad %d\n", bad); return 0; }
     std::setvbuf(stdout, nullptr, _IONBF, 0);   // a crash then shows where it happened
@@ -1619,6 +1722,7 @@ int main() {
     testRhythmV7();
     testListeningV8();
     testHeldChordsV81();
+    testPolyphonyV9();
     testPhrasesV8();
     testEchoV8();
     testNoAllocAndFuzz();

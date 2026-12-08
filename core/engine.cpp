@@ -1,3 +1,4 @@
+#include <cstdlib>
 #include <cstdio>
 #include "engine.h"
 #include <algorithm>
@@ -37,7 +38,7 @@ void Engine::reset() {
     velLo_ = velHi_ = -1.f;
     midiBendSemis_ = 0.f; bendSmooth_ = 0.f; lastBendOut_ = 8192;
     lastAttackDb_ = -120.f;
-    glideUntil_ = -1; polyHeard_ = 1.f; lastStrike_ = 0;
+    glideUntil_ = -1; polyHeard_ = 1.f; lastStrike_ = 0; earChordN_ = 0; earStartShown_ = -1; lastChordN_ = 0; lastChordAt_ = -1;
     selfStart_ = false;
     pulse_.reset();
     onsets_.clear();
@@ -189,7 +190,8 @@ void Engine::updateHarmony() {
     float wM = 0.f;
     for (int i = 0; i < 12; ++i) { midiK[i] = midiKeyHist_[i]; wM += midiK[i]; }
     normalise12(midiK);
-    const bool haveA = useAudio && wA > 20.f, haveN = wN >= 1.f, haveM = useMidi && wM > 1.f;
+    // (the MIDI histories also hold the chords heard by ear, note by note)
+    const bool haveA = useAudio && wA > 20.f, haveN = wN >= 1.f, haveM = wM > 1.f;
     {
         const int k = (int)haveA + (int)haveN + (int)haveM;
         for (int i = 0; i < 12; ++i)
@@ -225,7 +227,7 @@ void Engine::updateHarmony() {
     float wR = 0.f;
     for (int64_t s = recent_.first(); s < recent_.count(); ++s) {
         const MemEvent& e = recent_.at(s);
-        if (!e.pitched) continue;
+        if (!e.pitched || (e.chord && !e.midi)) continue;   // (a chord by ear: all its notes count, above)
         const float age = (float)((now_ - e.time) / sr_);
         float w = e.velocity * std::exp(-std::max(0.f, age) / 1.5f) *
                   (e.dur > 0.f ? std::min(e.dur, 1.f) : 0.3f);
@@ -243,7 +245,7 @@ void Engine::updateHarmony() {
         for (int p = 0; p < 128; ++p)
             if (held_[p]) { heldC[p % 12] += 0.3f + heldVel_[p]; wH += 1.f; }
     normalise12(heldC);
-    const bool haveMC = useMidi && wMC > 0.2f, haveH = wH > 0.f;
+    const bool haveMC = wMC > 0.2f, haveH = wH > 0.f;
     {
         const int k = (int)haveC + (int)haveR + (int)haveMC;
         for (int i = 0; i < 12; ++i) {
@@ -764,12 +766,13 @@ int Engine::generatePhrase(int heard, GenNote* out, int cap) {
     {
         // you play chords (strummed: heard as sounds without a clear single pitch): answer chords
         const int n = (int)std::min<int64_t>(std::clamp(heard, 2, 32), onsets_.size());
-        int withChord = 0, pitchedN = 0;
+        int withChord = 0, pitchedN = 0, chordN = 0;
         for (int i = 0; i < n; ++i) {
             const MemEvent& e = onsets_.at(onsets_.count() - n + i);
-            withChord += e.chordRoot >= 0; pitchedN += e.pitched;
+            withChord += e.chordRoot >= 0; pitchedN += e.pitched && !e.chord; chordN += e.chord;
         }
-        if (polyHeard_ >= 2.2f && withChord * 2 >= n && pitchedN * 2 < n) return generateChordPhrase(n, out, cap);
+        // (chords heard note by note, or strums heard as one sound with a colour)
+        if (chordN * 2 >= n || (polyHeard_ >= 2.2f && withChord * 2 >= n && pitchedN * 2 < n)) return generateChordPhrase(n, out, cap);
     }
     const uint16_t realMask = answerScaleMask();
     uint16_t mask = realMask;
@@ -1301,8 +1304,12 @@ void Engine::onHeard(const HeardEvent& e, const Transport& tr, int64_t blockStar
     if (!e.midi && e.type == HeardEvent::End && selfStart_) { selfStart_ = false; return; }
     if (!e.midi && e.type == HeardEvent::Start) selfStart_ = false;
     // MIDI notes go to the timeline one by one in onMidi (chords, legato)
-    if (!e.midi && e.type == HeardEvent::End)
+    if (!e.midi && e.type == HeardEvent::End) {
         timelinePush(e.time, TimelineEvent::PlayerOff, (int)std::lround(e.pitch), 0);
+        for (int i = 0; i < earChordN_; ++i) timelinePush(e.time, TimelineEvent::PlayerOff, earChord_[i], 0);
+        earChordN_ = 0;
+    }
+    if (e.type == HeardEvent::Chord) { if (!e.midi && !selfStart_) onHeardChord(e); return; }
     if (e.type == HeardEvent::End) {
         releaseTied(e.time);
         auto close = [&](auto& ring) {
@@ -1339,6 +1346,7 @@ void Engine::onHeard(const HeardEvent& e, const Transport& tr, int64_t blockStar
             m.velocity = std::clamp((lastAttackDb_ - p_.velLowDb) / (p_.velHighDb - p_.velLowDb), 0.f, 1.f) * 0.97f + 0.03f;
         }
         timelinePush(e.time, TimelineEvent::PlayerOn, (int)std::lround(e.pitch), (int)std::lround(m.velocity * 127.f));
+        earStartShown_ = (int)std::lround(e.pitch); earChordN_ = 0;
     }
     m.ioi = lastStartTime_ < 0 ? 0.25f
                                : std::min(4.f, (float)((e.time - lastStartTime_) / sr_));
@@ -1374,6 +1382,73 @@ void Engine::onHeard(const HeardEvent& e, const Transport& tr, int64_t blockStar
             trigger(std::max(e.commitTime, blockStart), tr, blockStart,
                     eventsNeeded() <= 1 ? TimelineEvent::Reflex : TimelineEvent::Interjection, (float)newEvents_);
     }
+}
+
+// The notes of a chord you struck, heard ~0.1 s after its attack (the Start came first, with
+// one pitch or none): they become one event, like keys struck together on a keyboard.
+void Engine::onHeardChord(const HeardEvent& e) {
+    if (onsets_.empty() || onsets_.last().time != e.time || e.numNotes < 2) return;
+    int q[HeardEvent::kMaxNotes];
+    const int n = std::min<int>(e.numNotes, HeardEvent::kMaxNotes);
+    for (int i = 0; i < n; ++i) q[i] = std::clamp((int)std::lround(e.notes[i]), 0, 127);
+    // its own chord coming back through the mic
+    int own = 0;
+    for (int i = 0; i < n; ++i) {
+        const int64_t since = e.time - lastEmitOn_[q[i]];
+        own += soundId_[q[i]] && since > -(int64_t)(0.005 * sr_) && since < (int64_t)(0.15 * sr_);
+    }
+    if (own * 2 >= n) return;
+    // the timeline: the chord's notes, in place of the one shown at the attack
+    const int vel = (int)std::lround(onsets_.last().velocity * 127.f);
+    bool shownIn = false;
+    for (int i = 0; i < n; ++i) shownIn |= q[i] == earStartShown_;
+    if (earStartShown_ >= 0 && !shownIn) timelinePush(e.time, TimelineEvent::PlayerOff, earStartShown_, 255);   // 255: not a note after all
+    earChordN_ = 0;
+    for (int i = 0; i < n; ++i) {
+        if (q[i] != earStartShown_) timelinePush(e.time, TimelineEvent::PlayerOn, q[i], vel);
+        earChord_[earChordN_++] = (int8_t)q[i];
+    }
+    if (shownIn) {   // (the shown note closes with the others)
+        for (int i = 0; i < earChordN_; ++i) if (earChord_[i] == earStartShown_) { earChord_[i] = earChord_[--earChordN_]; break; }
+    }
+    // which chord: the template that covers its notes best, the bass weighing a bit more
+    float v[12] = {};
+    for (int i = 0; i < n; ++i) v[q[i] % 12] += i == 0 ? 1.3f : 1.f;
+    float tot = 0.f;
+    for (float x : v) tot += x;
+    int bestRoot = -1; uint16_t bestMask = 0; float best = -1e9f;
+    for (int ch = 0; ch < Harmony::NumChords; ++ch)
+        for (int root = 0; root < 12; ++root) {
+            const uint16_t m = rotateMask(kChordMasks[ch], root);
+            float in = 0.f;
+            for (int i = 0; i < 12; ++i) if (m >> i & 1) in += v[i];
+            in /= tot;
+            const float score = in - (1.f - in) - 0.04f * popcount12(m) + 0.3f * v[root];
+            if (score > best) { best = score; bestRoot = root; bestMask = m; }
+        }
+    // the event: its top note carries the melody, it is a chord, and its colour counts
+    auto raise = [&](auto& ring) {
+        if (ring.empty() || ring.last().time != e.time) return;
+        MemEvent& last = ring.last();
+        const float prevPitch = ring.size() >= 2 ? ring.at(ring.count() - 2).pitch : (float)q[n - 1];
+        last.pitch = (float)q[n - 1];
+        last.pitched = true;
+        last.chord = true;
+        last.interval = ring.size() >= 2 ? (int8_t)std::clamp((int)std::lround(last.pitch - prevPitch), -24, 24) : 0;
+        last.chordRoot = (int8_t)bestRoot;
+        last.chordMask = bestMask;
+    };
+    raise(recent_);
+    raise(onsets_);
+    if (!p_.freeze) raise(memory_);
+    for (int i = 0; i < n; ++i) {
+        const float w = 0.3f + onsets_.last().velocity;
+        midiKeyHist_[q[i] % 12] += w;
+        midiChordC_[q[i] % 12] += w;
+    }
+    polyHeard_ = 0.7f * polyHeard_ + 0.3f * (float)n;
+    ++chordsHeard_;
+    lastChordN_ = n; lastChordAt_ = e.time;
 }
 
 void Engine::addMidiInput(int offset, bool on, int ch, int pitch, int vel) {

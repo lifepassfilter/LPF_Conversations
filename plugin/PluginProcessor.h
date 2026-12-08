@@ -53,6 +53,7 @@ public:
     std::atomic<int> uiPulseDiv{2}, uiAnswerScale{0};
     std::atomic<bool> uiPlayingAlong{false};
     std::atomic<uint32_t> uiSelfHeard{0};
+    std::atomic<int> uiChordSize{0};          // notes in the chord heard by ear in the last 1.5 s (0: none)
     std::atomic<float> uiSelfHeardAgo{1e9f};
     std::atomic<int> uiKeyRoot{-1}, uiScale{0}, uiChordRoot{-1}, uiChord{0};
     std::atomic<int> uiPhase{0}, uiHeardInPhrase{0}, uiEventsNeeded{1};

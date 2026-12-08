@@ -210,6 +210,9 @@ public:
     float lastAttackDb() const { return lastAttackDb_; }   // audio: level of your last attack
     // its own notes heard coming back (MIDI loop, or its synth reaching the mic): count, last time
     uint32_t selfHeardCount() const { return selfHeard_; }
+    uint32_t chordsHeard() const { return chordsHeard_; }   // chords heard by ear, note by note
+    int lastChordSize() const { return lastChordN_; }        // how many notes in the last one
+    double secondsSinceChord() const { return lastChordAt_ < 0 ? 1e9 : (double)(now_ - lastChordAt_) / sr_; }
     double secondsSinceSelfHeard() const { return (double)(now_ - lastSelfHeard_) / sr_; }
 
     // Exposed for tests: generate an answer from the current memory.
@@ -281,6 +284,13 @@ private:
     int lastBendOut_ = 8192;
     int64_t glideUntil_ = -1;      // its own glides own the pitch bend until then
     float polyHeard_ = 1.f;        // how many notes you play together (smoothed)
+    // the notes of your last chord heard by ear (for the timeline), and the note first shown for it
+    int8_t earChord_[6] = {};
+    int earChordN_ = 0, earStartShown_ = -1;
+    uint32_t chordsHeard_ = 0;
+    int lastChordN_ = 0;
+    int64_t lastChordAt_ = -1;
+    void onHeardChord(const HeardEvent& e);
     int lastStrike_ = 0;           // MIDI: notes struck together in your last attack
     float lastAttackDb_ = -120.f;
     // rhythm

@@ -17,6 +17,7 @@ struct MemEvent {
     int64_t time = 0;     // sample time of the attack
     bool midi = false;    // from MIDI input
     bool glide = false;   // reached without a new attack (slide, glide, legato on the voice)
+    bool chord = false;   // several notes struck together (pitch: the top one)
     int8_t chordRoot = -1;     // the chord heard while it sounded (-1 = none)
     uint16_t chordMask = 0;
 };

@@ -19,7 +19,7 @@ void Analyzer::prepare(double sampleRate) {
     tauMax_ = std::min(yinW_ - 2, (int)(sr_ / 55.0));
 
     int ringSize = 1;
-    while (ringSize < 2 * yinFftN_) ringSize <<= 1;
+    while (ringSize < 3 * yinFftN_) ringSize <<= 1;   // (chords: a window before the attack too)
     ring_.assign(ringSize, 0.f);
     ringMask_ = ringSize - 1;
 
@@ -43,6 +43,7 @@ void Analyzer::prepare(double sampleRate) {
     for (int i = 0; i < yinFftN_; ++i)
         chromaWin_[i] = 0.5f - 0.5f * std::cos(2.0 * M_PI * i / yinFftN_);
     chRe_.assign(yinFftN_, 0.f); chIm_.assign(yinFftN_, 0.f); chMag_.assign(yinFftN_ / 2, 0.f);
+    mpAmp_.assign(yinFftN_ / 2, 0.f); mpFreq_.assign(yinFftN_ / 2, 0.f); mpRes_.assign(yinFftN_ / 2, 0.f); mpBefore_.assign(yinFftN_ / 2, 0.f);
     binPc_.assign(yinFftN_ / 2, -1);
     binW_.assign(yinFftN_ / 2, 0.f);
     for (int k = 1; k < yinFftN_ / 2; ++k) {
@@ -199,7 +200,7 @@ void Analyzer::reset() {
     prevFlux_ = 0.f; lastOnset_ = -1000000;
     levelDb_ = prevLevelDb_ = -120.f;
     std::fill(slowHist_, slowHist_ + 8, -120.f);
-    levelPos_ = 0; slowDb_ = -120.f; candTime_ = -1; gateArmed_ = true;
+    levelPos_ = 0; slowDb_ = -120.f; candTime_ = -1; gateArmed_ = true; chordAt_ = -1;
     std::fill(centHist_, centHist_ + 8, 0.f); centPos_ = 0; candCentroid_ = 0.f; centSmooth_ = 0.f;
     noteState_ = Idle; pendCount_ = 0; deviateCount_ = 0;
     lastActive_ = -1000000; numEvents_ = 0;
@@ -310,6 +311,18 @@ void Analyzer::onsetAnalysis(int64_t frameEnd, bool& onset) {
             const float rise = single ? 2.f : 3.f;
             if (slowDb_ - candBase_ > rise || brighter) { onset = loud; candOnsetTime_ = candTime_; candTime_ = -1; }
             else if (++candHops_ > 6) candTime_ = -1;
+        }
+        // a soft strum over a chord still ringing: its strings come in one by one, so the spectrum
+        // never jumps, but the level climbs fast. 6 dB within ~25 ms is a new attack. (Not for a
+        // single note or a voice: they swell.)
+        const bool chordRinging = !modeBright_ && !(notePitched_ && poly_ < 2.5f);
+        if (!onset && chordRinging && candTime_ < 0 && spaced && noteState_ == Active &&
+            frameEnd - noteStart_ > (int64_t)(0.15 * sr_) && slowDb_ - minRecent > 6.f) {
+            int age = 1;   // hops since the level was at its lowest
+            for (int i = 0; i < 8; ++i)
+                if (slowHist_[i] <= minRecent) age = ((levelPos_ - 1 - i) & 7) + 1;
+            onset = loud;
+            candOnsetTime_ = frameEnd - (int64_t)age * hop_;
         }
     }
     if (onset) { lastOnset_ = frameEnd; gateArmed_ = false; }
@@ -442,6 +455,9 @@ void Analyzer::commitPending(int64_t now, bool pitched, float pitch) {
         e.pitch = std::clamp(24.f + 84.f * x, 24.f, 108.f);
     }
     push(e);
+    // its notes, once a window's worth of sound after the attack is there (not for glides,
+    // nor in bright mode: birds and voices sing one note at a time)
+    if (!e.legato && !modeBright_) { chordFor_ = e.time; chordAt_ = e.time + yinFftN_ + (int64_t)(0.03 * sr_); }   // past the noise of the attack
     if (notePitched_ && notePitch_ > 0.f) { prevPitch_ = notePitch_; prevStart_ = noteStart_; }
     noteState_ = Active;
     notePitch_ = e.pitch;
@@ -449,6 +465,151 @@ void Analyzer::commitPending(int64_t now, bool pitched, float pitch) {
     noteStart_ = e.time;
     notePeakDb_ = pendPeakDb_;
     deviateCount_ = 0;
+}
+
+int Analyzer::multiPitch(float* notes, int maxNotes, int beforeBack) {
+    // tuned on piano, guitar, saw and electric-piano chords (tests/: 99 % of the notes, 97 % right)
+    constexpr float kProm = 6.f, kTol = 0.02f, kStop = 0.2f, kLowHz = 500.f, kValley = 1.5f;
+    const int N = yinFftN_, K = N / 2;
+    // what sounded just before the attack: notes still ringing from before are not part of it
+    for (int i = 0; i < N; ++i) { chRe_[i] = sampleAt(beforeBack + N - i) * chromaWin_[i]; chIm_[i] = 0.f; }
+    chromaFft_.transform(chRe_.data(), chIm_.data());
+    for (int k = 0; k < K; ++k) mpBefore_[k] = std::sqrt(chRe_[k] * chRe_[k] + chIm_[k] * chIm_[k]);
+    for (int i = 0; i < N; ++i) { chRe_[i] = sampleAt(N - i) * chromaWin_[i]; chIm_[i] = 0.f; }
+    chromaFft_.transform(chRe_.data(), chIm_.data());
+    float mx = 0.f;
+    // what is new since the attack: the spectrum minus the one before it (notes still
+    // ringing from before fade, the ones struck now come up)
+    for (int k = 0; k < K; ++k) {
+        chMag_[k] = std::max(0.f, std::sqrt(chRe_[k] * chRe_[k] + chIm_[k] * chIm_[k]) - mpBefore_[k]);
+        mx = std::max(mx, chMag_[k]);
+    }
+    if (mx <= 1e-9f) return 0;
+    const float binHz = (float)(sr_ / N);
+    const float fMax = (float)std::min(4000.0, 0.45 * sr_);
+    const int kMax = std::min(K - 2, (int)(fMax / binHz));
+    // spectral peaks above -50 dB of the strongest, amplitudes compressed (sqrt) so that
+    // the quieter notes of a chord still count; frequency by parabolic interpolation
+    const float floorMag = mx * 0.00316f;
+    for (int k = 0; k < K; ++k) { mpAmp_[k] = 0.f; mpRes_[k] = 0.f; }
+    for (int k = 2; k <= kMax; ++k) {
+        const float m = chMag_[k];
+        if (m < floorMag || m < chMag_[k - 1] || m <= chMag_[k + 1]) continue;
+        // tonal peaks only: well above the spectrum around them (the noise of an attack,
+        // a pick or a breath has peaks too, but not standing out like a string's partials)
+        // (the floor: the lower half of the bins around, which the other notes' partials leave alone)
+        const int w = std::clamp((int)(0.05f * k), 6, 60);
+        float tmp[128]; int cnt = 0;
+        for (int j = std::max(1, k - w); j <= std::min(K - 1, k + w); ++j)
+            if (std::abs(j - k) > 1) tmp[cnt++] = chMag_[j];
+        if (k * binHz < kLowHz) {
+            // low down, the notes of a chord crowd each other (a few bins apart): a peak with
+            // clear dips on both sides will do
+            float l = m, r = m;
+            for (int j = k - 1; j >= std::max(1, k - 6) && chMag_[j] <= l; --j) l = chMag_[j];
+            for (int j = k + 1; j <= std::min(K - 1, k + 6) && chMag_[j] <= r; ++j) r = chMag_[j];
+            if (m < kValley * std::max(l, r)) continue;
+        } else if (cnt >= 4) {
+            std::nth_element(tmp, tmp + cnt / 4, tmp + cnt);
+            if (m < kProm * tmp[cnt / 4]) continue;
+        }
+        const float a = std::log(chMag_[k - 1] + 1e-12f), b = std::log(m + 1e-12f), c = std::log(chMag_[k + 1] + 1e-12f);
+        const float den = a - 2.f * b + c;
+        const float off = std::fabs(den) > 1e-9f ? std::clamp(0.5f * (a - c) / den, -0.5f, 0.5f) : 0.f;
+        mpFreq_[k] = (k + off) * binHz;
+        mpAmp_[k] = mpRes_[k] = std::sqrt(m / mx);
+    }
+    const float fLo = std::max(50.f, std::max(settings_.lowHz, 440.f * std::exp2((minMidi_ - 69.f) / 12.f)));
+    const float fHi = std::min(1100.f, settings_.highHz > 0.f ? settings_.highHz : 2000.f);   // chords live below C6
+    if (fHi <= fLo) return 0;
+    constexpr int H = 16;
+    // the peak (bin) that is harmonic h of f0, in the residual; -1 if none
+    auto partial = [&](float f0, int h) -> int {
+        const float fh = f0 * h;
+        if (fh > fMax) return -1;
+        const float tol = std::max(kTol * fh, 0.4f * binHz);
+        const int k0 = std::max(2, (int)((fh - tol) / binHz)), k1 = std::min(kMax, (int)((fh + tol) / binHz) + 1);
+        int best = -1;
+        for (int k = k0; k <= k1; ++k)
+            if (mpRes_[k] > 0.f && std::fabs(mpFreq_[k] - fh) <= tol && (best < 0 || mpRes_[k] > mpRes_[best])) best = k;
+        return best;
+    };
+    // salience: weighted harmonic sum (Klapuri's weights favour the true fundamental over
+    // its octaves below); a candidate with neither its 1st nor its 3rd partial is an octave too low
+    auto salience = [&](float f0) {
+        float s = 0.f, odd = 0.f;
+        for (int h = 1; h <= H; ++h) {
+            const int k = partial(f0, h);
+            if (k < 0) continue;
+            const float g = (f0 + 27.f) / (h * f0 + 320.f);
+            s += g * mpRes_[k];
+            if (h <= 3) odd += mpRes_[k];   // (a note has one of its first partials)
+        }
+        return odd > 0.f ? s : 0.f;
+    };
+    int n = 0;
+    float first = 0.f;
+    const float step = std::exp2(1.f / 120.f), coarse = std::exp2(1.f / 48.f);
+    for (int it = 0; it < 12 && n < maxNotes; ++it) {
+        // a quarter-semitone grid, then a closer look around the best
+        float best = 0.f, bestF = 0.f;
+        for (float f = fLo; f <= fHi; f *= coarse) {
+            const float sl = salience(f);
+            if (sl > best) { best = sl; bestF = f; }
+        }
+        if (best > 0.f) {
+            const float c = bestF;
+            for (float f = c / coarse; f <= c * coarse; f *= step) {
+                const float sl = salience(f);
+                if (sl > best) { best = sl; bestF = f; }
+            }
+        }
+        if (n == 0) first = best;
+        if (best <= 0.f || best < kStop * first) break;
+        // its pitch from its first partials, and how much of it is there
+        float wsum = 0.f, fsum = 0.f;
+        int found = 0, k1 = -1;
+        int ks[H + 1];
+        float amp[H + 1];
+        for (int h = 1; h <= H; ++h) {
+            ks[h] = partial(bestF, h);
+            amp[h] = ks[h] >= 0 ? mpRes_[ks[h]] : 0.f;
+            if (ks[h] >= 0) {
+                ++found;
+                if (h == 1) k1 = ks[h];
+                if (h <= 4) { wsum += amp[h]; fsum += amp[h] * mpFreq_[ks[h]] / h; }
+            }
+        }
+        // take it out of the residual; a partial it shares with another note keeps what
+        // exceeds a smooth spectral envelope (the other note's share)
+        for (int h = 1; h <= H; ++h) {
+            if (ks[h] < 0) continue;
+            float env = amp[h], cnt = 1.f;
+            if (h > 1) { env += amp[h - 1]; cnt += 1.f; }
+            if (h < H) { env += amp[h + 1]; cnt += 1.f; }
+            const float take = std::min(amp[h], 1.5f * env / cnt);
+            mpRes_[ks[h]] = std::max(0.f, mpRes_[ks[h]] - take);
+        }
+        (void)k1;
+        // a lone peak is not a note (it is gone now); two partials do for a strong one (electric piano)
+        const bool rooted = ks[1] >= 0 || (ks[2] >= 0 && ks[3] >= 0);   // (two low notes close together blur their fundamentals)
+        if (!rooted || wsum <= 0.f || found < (best >= 0.5f * first ? 2 : 3)) continue;
+        // a weak note at a whole multiple of one already found (octave, twelfth, two octaves...)
+        // is most likely what is left of that note's partials
+        bool partialOf = false;
+        for (int i = 0; i < n; ++i) {
+            const float r = bestF / (440.f * std::exp2((notes[i] - 69.f) / 12.f));
+            const float hr = std::round(r);
+            partialOf |= hr >= 2.f && std::fabs(r - hr) < 0.03f * hr;
+        }
+        if (partialOf && best < 0.5f * first) continue;
+        const float midi = 69.f + 12.f * std::log2((fsum / wsum) / 440.f);
+        bool dup = false;
+        for (int i = 0; i < n; ++i) dup |= std::fabs(notes[i] - midi) < 0.6f;
+        if (!dup) notes[n++] = midi;
+    }
+    std::sort(notes, notes + n);
+    return n;
 }
 
 void Analyzer::endNote(int64_t t) {
@@ -510,6 +671,22 @@ void Analyzer::analyseFrame(int64_t frameEnd) {
     }
 
     if (noteState_ != Idle && levelDb_ > settings_.gateDb) lastActive_ = frameEnd;
+
+    if (chordAt_ >= 0 && frameEnd >= chordAt_) {
+        if (noteState_ == Active && noteStart_ == chordFor_) {
+            HeardEvent c;
+            c.type = HeardEvent::Chord;
+            c.time = chordFor_; c.commitTime = frameEnd;
+            const int n = multiPitch(c.notes, HeardEvent::kMaxNotes, (int)(frameEnd - chordFor_));
+            if (n >= 2) {
+                c.numNotes = (uint8_t)n;
+                c.pitch = c.notes[n - 1]; c.pitched = true;
+                c.velocity = velocityFromDb(notePeakDb_);
+                push(c);
+            }
+        }
+        chordAt_ = -1;
+    }
 
     if (noteState_ == Pending) {
         pendPeakDb_ = std::max(pendPeakDb_, levelDb_);
