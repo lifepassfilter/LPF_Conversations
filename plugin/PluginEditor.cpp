@@ -761,18 +761,19 @@ private:
             auto* c = chips.add(new StepChip(juce::String(i + 1), u8(labels[i])));
             c->setDescription(i == 0 ? u8("Audio or MIDI, kind of sound, silence, guided setup.") : u8("The MIDI channel of its answers, a test note."));
             c->onClick = [this, i, c] {
+                juce::Component::SafePointer<Content> safe(this);   // (outlives the menu)
                 std::unique_ptr<juce::Component> pop;
                 if (i == 0) {
                     auto lp = std::make_unique<ListenPop>(proc);
-                    lp->onSetup = [this, raw = lp.get()] {
+                    lp->onSetup = [safe, raw = lp.get()] {
                         if (auto* box = raw->findParentComponentOfClass<juce::CallOutBox>()) box->dismiss();
-                        juce::MessageManager::callAsync([sp = juce::Component::SafePointer<Content>(this)] { if (sp) sp->openWelcome(); }); };
+                        juce::MessageManager::callAsync([safe] { if (safe) safe->openWelcome(); }); };
                     pop = std::move(lp);
                 } else {
                     auto op = std::make_unique<OutPop>(proc);
-                    op->onRouting = [this, raw = op.get()] {
+                    op->onRouting = [safe, raw = op.get()] {
                         if (auto* box = raw->findParentComponentOfClass<juce::CallOutBox>()) box->dismiss();
-                        juce::MessageManager::callAsync([sp = juce::Component::SafePointer<Content>(this)] { if (sp) sp->showView(View::Routing); }); };
+                        juce::MessageManager::callAsync([safe] { if (safe) safe->showView(View::Routing); }); };
                     pop = std::move(op);
                 }
                 pop->setLookAndFeel(&getLookAndFeel());
