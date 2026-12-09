@@ -22,7 +22,7 @@ struct Params {
     int rangeLow = 36, rangeHigh = 96;
     float sensitivity = 0.5f;   // onset sensitivity
     float gateDb = -55.f;
-    int grid = 0;               // 0 off, 1 = 1/4, 2 = 1/8, 3 = 1/16 (needs host transport)
+    int grid = 0;               // 0 off, 1 = 1/4, 2 = 1/8, 3 = 1/16, 4 = auto (the subdivision that fits each beat; needs host transport)
     int channel = 1;            // 1..16
     bool freeze = false;        // stop learning (still listens and answers)
     bool respond = true;        // false = listen only
@@ -238,6 +238,22 @@ private:
     bool playerHolding() const;
     void updateBend(int n, MidiSink& out);
     int64_t snapToGrid(int64_t t, const Transport& tr, int64_t blockStart) const;
+    // Puts an answer on the song's grid, beat by beat (Auto: the subdivision that fits each beat
+    // best, simple ones first, triplets if you play them), with your swing, then, with Humanize,
+    // the way you sit on the beat: a little behind on off-beats, ahead or behind like you.
+    // notes[].time (seconds from t) are moved in place.
+    void quantize(GenNote* notes, int k, int64_t t, const Transport& tr, int64_t blockStart);
+    // how you play against the song's grid, learnt from your attacks while the transport runs
+    void learnFeel(int64_t time, const Transport& tr, int64_t blockStart);
+    float feelOffset_ = 0.f;     // beats you sit ahead (<0) or behind (>0) the grid, on average
+    float feelSwing_ = 0.f;      // how late your off-beat eighths are (beats, 0 = straight)
+    float feelTriplets_ = 0.f;   // 0..1: how much your attacks sit on triplets rather than on sixteenths
+    int feelCount_ = 0;
+public:
+    float learntSwing() const { return feelSwing_; }
+    float learntOffset() const { return feelOffset_; }
+    float learntTriplets() const { return feelTriplets_; }
+private:
     void schedule(int64_t t, uint32_t id, int pitch, int vel, bool on, bool tied = false, int64_t onTime = 0, int64_t plannedOff = 0);
     void emit(int64_t blockStart, int n, MidiSink& out);
     float rnd();

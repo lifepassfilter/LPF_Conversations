@@ -476,7 +476,7 @@ public:
         buildWelcome();
         buildHelp();
         buildDisplay();
-        showView(View::Character);
+        showMain();
         welcome.setVisible(!settings.welcomeDone);
         addMouseListener(this, true);
         built = true;
@@ -583,8 +583,13 @@ public:
         // right panel views
         rightPainter.setBounds(rightR);
         timelineAcc.setBounds(timelineR);
-        character.setBounds(rightR);
-        advanced.setBounds(rightR);
+        {
+            auto seg = rightR.withHeight(48).reduced(8, 6);
+            simpleBtn.setBounds(seg.removeFromLeft(seg.getWidth() / 2));
+            expertBtn.setBounds(seg);
+        }
+        character.setBounds(rightR.withTrimmedTop(50));
+        advanced.setBounds(rightR.withTrimmedTop(50));
         routing.setBounds(rightR);
         layoutCharacter();
         layoutAdvanced();
@@ -648,7 +653,7 @@ public:
         if (k == juce::KeyPress::escapeKey) {
             if (help.isVisible()) { closeDialog(help); return true; }
             if (display.isVisible()) { closeDialog(display); return true; }
-            if (currentView != View::Character) { showView(View::Character); return true; }
+            if (currentView == View::Routing) { showMain(); return true; }
             return false;
         }
         auto* focused = juce::Component::getCurrentlyFocusedComponent();
@@ -673,13 +678,105 @@ private:
     std::unique_ptr<ButtonAtt> respondAtt;
     juce::TextButton helpBtn{"Help"}, displayBtn{"Display"};
 
+    // the two chips open small menus: what it listens to, where its answers go
+    struct ListenPop : juce::Component {
+        std::unique_ptr<ui::Choice> source, ear;
+        juce::Label noise;
+        juce::TextButton measure{u8("Measure silence")}, setup{u8("Run the guided setup again…")};
+        std::function<void()> onSetup;
+        ListenPop(DialogueProcessor& proc) {
+            source = std::make_unique<ui::Choice>(*proc.apvts.getParameter("source"), u8("It listens to"), juce::StringArray{"Audio", "MIDI", "Both"});
+            source->labelHeight = 24;
+            ear = std::make_unique<ui::Choice>(*proc.apvts.getParameter("mode"), u8("Kind of sound"), juce::StringArray{"Instrument", u8("Bright (voice, birds)")});
+            ear->labelHeight = 24;
+            ear->onPick = [&proc](int i) {
+                setParam(proc, "lowcut", i == 1 ? 100.f : 55.f);
+                setParam(proc, "highcut", i == 1 ? 10000.f : 2000.f);
+            };
+            for (auto* c : std::initializer_list<juce::Component*>{source.get(), ear.get(), &noise, &measure, &setup}) addAndMakeVisible(c);
+            styleButton(measure, {}, false, 13.f);
+            styleButton(setup, {}, false, 13.f);
+            measure.onClick = [&proc] { proc.requestCalibration(); };
+            setup.onClick = [this] { if (onSetup) onSetup(); };
+            noise.setText(u8("Silence threshold: ") + juce::String(juce::roundToInt(getParam(proc, "gate"))) + " dB", juce::dontSendNotification);
+            setSize(340, 290);
+        }
+        void resized() override {
+            auto r = getLocalBounds().reduced(14);
+            source->setBounds(r.removeFromTop(70)); r.removeFromTop(8);
+            ear->setBounds(r.removeFromTop(70)); r.removeFromTop(10);
+            auto row = r.removeFromTop(40);
+            measure.setBounds(row.removeFromRight(150));
+            noise.setBounds(row);
+            r.removeFromTop(10);
+            setup.setBounds(r.removeFromTop(44));
+        }
+    };
+    struct OutPop : juce::Component {
+        juce::OwnedArray<juce::TextButton> ch;
+        juce::TextButton test{u8("Play a test note (C4)")}, routing{u8("Nothing coming out? Routing check")};
+        std::function<void()> onRouting;
+        juce::Label title{{}, u8("Its answers go out on MIDI channel")};
+        OutPop(DialogueProcessor& proc) {
+            addAndMakeVisible(title);
+            const int cur = juce::roundToInt(getParam(proc, "channel"));
+            for (int i = 1; i <= 16; ++i) {
+                auto* b = ch.add(new juce::TextButton(juce::String(i)));
+                styleButton(*b, {}, false, 13.f);
+                b->setTitle(u8("Channel ") + juce::String(i));
+                b->setRadioGroupId(99);
+                b->setClickingTogglesState(true);
+                b->setToggleState(i == cur, juce::dontSendNotification);
+                b->onClick = [&proc, i] { setParam(proc, "channel", (float)i); };
+                addAndMakeVisible(b);
+            }
+            styleButton(test, {}, false, 13.f);
+            styleButton(routing, "right", false, 13.f);
+            routing.getProperties().set("iconRight", true);
+            test.onClick = [&proc] { proc.requestTestNote(); };
+            routing.onClick = [this] { if (onRouting) onRouting(); };
+            addAndMakeVisible(test);
+            addAndMakeVisible(routing);
+            setSize(330, 230);
+        }
+        void resized() override {
+            auto r = getLocalBounds().reduced(14);
+            title.setBounds(r.removeFromTop(24));
+            r.removeFromTop(6);
+            for (int row = 0; row < 2; ++row) {
+                auto line = r.removeFromTop(36);
+                const int w = line.getWidth() / 8;
+                for (int c = 0; c < 8; ++c) ch[row * 8 + c]->setBounds(line.removeFromLeft(w).reduced(2));
+            }
+            r.removeFromTop(10);
+            test.setBounds(r.removeFromTop(40));
+            r.removeFromTop(8);
+            routing.setBounds(r.removeFromTop(40));
+        }
+    };
+
     void buildHeader() {
-        const char* labels[] = {"Listens to", "Answers on", "Settings"};
-        for (int i = 0; i < 3; ++i) {
+        const char* labels[] = {"Listens to", "Answers on"};
+        for (int i = 0; i < 2; ++i) {
             auto* c = chips.add(new StepChip(juce::String(i + 1), u8(labels[i])));
-            c->onClick = [this, i] {
-                if (i == 0) openWelcome();   // listen again
-                else showView(i == 1 ? View::Routing : View::Advanced);
+            c->setDescription(i == 0 ? u8("Audio or MIDI, kind of sound, silence, guided setup.") : u8("The MIDI channel of its answers, a test note."));
+            c->onClick = [this, i, c] {
+                std::unique_ptr<juce::Component> pop;
+                if (i == 0) {
+                    auto lp = std::make_unique<ListenPop>(proc);
+                    lp->onSetup = [this, raw = lp.get()] {
+                        if (auto* box = raw->findParentComponentOfClass<juce::CallOutBox>()) box->dismiss();
+                        juce::MessageManager::callAsync([sp = juce::Component::SafePointer<Content>(this)] { if (sp) sp->openWelcome(); }); };
+                    pop = std::move(lp);
+                } else {
+                    auto op = std::make_unique<OutPop>(proc);
+                    op->onRouting = [this, raw = op.get()] {
+                        if (auto* box = raw->findParentComponentOfClass<juce::CallOutBox>()) box->dismiss();
+                        juce::MessageManager::callAsync([sp = juce::Component::SafePointer<Content>(this)] { if (sp) sp->showView(View::Routing); }); };
+                    pop = std::move(op);
+                }
+                pop->setLookAndFeel(&getLookAndFeel());
+                juce::CallOutBox::launchAsynchronously(std::move(pop), c->getBounds(), this);
             };
             addAndMakeVisible(c);
         }
@@ -703,10 +800,9 @@ private:
         juce::String s = src == 1 ? "MIDI keyboard" : (src == 2 ? "Audio + MIDI" : (bright ? u8("Audio · Bright") : u8("Audio · instrument")));
         juce::String r = u8("channel ") + juce::String(juce::roundToInt(getParam(proc, "channel")));
         const int sm = juce::roundToInt(getParam(proc, "scalemode"));
-        juce::String c = sm == 1 ? u8("Any note") : sm == 2 ? u8("Fixed scale") : sm == 3 ? u8("Custom scale")
-                       : (keyRoot >= 0 ? keyText(keyRoot, scaleType) : u8("Scale: listening"));
-        const juce::String vals[] = {s, r, c};
-        for (int i = 0; i < 3; ++i)
+        juce::ignoreUnused(sm);
+        const juce::String vals[] = {s, r};
+        for (int i = 0; i < 2; ++i)
             if (chips[i]->value != vals[i]) {
                 chips[i]->value = vals[i];
                 chips[i]->setTitle(chips[i]->label + " : " + vals[i]);
@@ -1092,127 +1188,168 @@ private:
         if (note.isNotEmpty()) ui::text(g, note, r.removeFromTop(18), L.body(12.5f), cs == 1 ? p.signalText : p.muted);
     }
 
-    // ================================================================ right: character
-    // Three questions. Each one is a slider of its own (its most telling setting) and opens on
-    // the finer ones ("Adjust"); one open at a time. No factory presets: the sentences say
-    // what each setting does.
+    // ================================================================ right: Simple / Expert
+    // Simple: the three questions. Expert: every setting, in categories that open and close
+    // (remembered). A setting that doesn't apply right now is greyed, and its category says why.
+    // The mouse wheel only ever scrolls: no slider moves under it.
     juce::Component character, advanced, routing;
+    juce::TextButton simpleBtn{u8("Simple")}, expertBtn{u8("Expert")};
     juce::OwnedArray<QSlider> charSliders;
-    juce::OwnedArray<juce::TextButton> adjustBtns;
-    struct QCard { QSlider* macro = nullptr; juce::TextButton* adjust = nullptr; std::vector<QSlider*> subs; juce::String opens; };
-    std::vector<QCard> cards;
-    int openCard = -1;
-    juce::TextButton advancedBtn{u8("Settings: ear, expression, scale, MIDI")};
+    juce::Label simpleNote;
     View currentView = View::Character;
+
+    QSlider* charQ(juce::Component& parent, const char* id) {
+        auto* q = makeQ(id);
+        charSliders.add(q);
+        parent.addAndMakeVisible(q);
+        return q;
+    }
+
+    // the sliders' questions and sentences, shared by Simple and Expert
+    QSlider* makeQ(const char* id) {
+        const juce::String k(id);
+        auto key = [this] { return keyRoot >= 0 ? keyText(keyRoot, scaleType) : u8("the detected scale"); };
+        if (k == "patience")
+            return new QSlider(proc, "patience", u8("When does it answer?"), u8("Plays along"), u8("At the end"), [this](double v) {
+                if (v < lpfd::Engine::kPlayAlongZone) {
+                    if (getParam(proc, "groove") < 0.1f) return juce::String(u8("Plays along needs “Follows your rhythm”: for now, every note."));
+                    const float bpm = proc.uiPulseBpm.load();
+                    return bpm > 0.f ? u8("Plays along with you on your pulse (") + juce::String(juce::roundToInt(bpm)) + u8(" BPM), a bar behind.")
+                                     : juce::String(u8("Plays along once it finds your pulse. Until then: every note."));
+                }
+                if (v < 0.18) return u8("It answers every note, without waiting.");
+                return u8("It listens to about ") + juce::String(1 + juce::roundToInt(v * v * 15)) + u8(" notes, or ")
+                       + fmtS((float)(0.08 + 1.92 * std::pow(v, 1.5))) + u8(" of silence.");
+            });
+        if (k == "interruption")
+            return new QSlider(proc, "interruption", u8("Does it cut in?"), "Never", "Often", [](double v) {
+                return v < 0.03 ? u8("Never over you: it waits for a pause, and stops if you start again.")
+                     : v < 0.5 ? u8("Sometimes (") + juce::String(juce::roundToInt(v * 200)) + u8(" % of the time), and stops if you start again.")
+                               : u8("As soon as its patience allows, even over you.");
+            });
+        if (k == "groove")
+            return new QSlider(proc, "groove", u8("Follows your rhythm"), u8("Free"), u8("Your groove"), [this](double v) {
+                if (v < 0.1) return juce::String(u8("Free timing: it doesn't look for a pulse."));
+                const float bpm = proc.uiPulseBpm.load();
+                const juce::String how = v > 0.7 ? u8("keeps your patterns, tight") : u8("takes your patterns, loosely");
+                return bpm > 0.f ? u8("On your pulse (") + juce::String(juce::roundToInt(bpm)) + u8(" BPM): ") + how + "."
+                                 : u8("No pulse in your playing yet. Then it ") + how + ".";
+            });
+        if (k == "length")
+            return new QSlider(proc, "length", u8("How much does it say?"), u8("A little"), u8("A lot"), [](double v) {
+                return u8("About ") + juce::String(juce::jmax(1, juce::roundToInt(6 * v))) + u8(" notes for every 6 it heard.");
+            });
+        if (k == "random")
+            return new QSlider(proc, "random", u8("How close to you?"), u8("Your notes"), u8("Its own"), [key](double v) {
+                return v < 0.15 ? u8("Only what it heard from you, developed.")
+                     : v < 0.55 ? u8("Your motifs, with a few notes of its own in ") + key() + "."
+                                : u8("Mostly its own ideas, in ") + key() + ".";
+            });
+        if (k == "contrast")
+            return new QSlider(proc, "contrast", u8("Imitates or contradicts?"), "Imitates", "Contradicts", [](double v) {
+                return v < 0.25 ? u8("Follows your register, rhythm and contour.")
+                     : v < 0.6 ? u8("Sometimes it imitates, sometimes it opposes.")
+                               : u8("Goes the other way: other register, other rhythm.");
+            });
+        if (k == "fidelity")
+            return new QSlider(proc, "fidelity", u8("It quotes you"), "Snippets", "Long passages", [](double v) {
+                return v < 0.3 ? u8("Freely recombines your phrases.") : v < 0.7 ? u8("Quotes short fragments.") : u8("Quotes long passages.");
+            });
+        if (k == "memory")
+            return new QSlider(proc, "memory", u8("It remembers"), u8("Last notes"), "Everything", [](double v) {
+                return u8("About ") + juce::String(juce::roundToInt(8.0 * std::pow(2.0, v * 9.0))) + u8(" notes.");
+            });
+        if (k == "humanize")
+            return new QSlider(proc, "humanize", "Feel", "Machine", "Human", [](double v) {
+                return v < 0.1 ? u8("Instant, strict timing, even dynamics.")
+                               : u8("Phrases like you: leans into the peak, broadens the end, breathes.");
+            });
+        if (k == "chords")
+            return new QSlider(proc, "chords", u8("Chords"), u8("One voice"), u8("Chords"), [](double v) {
+                return v < 0.03 ? u8("A single line (it answers your chords with chords).")
+                     : v < 0.4 ? u8("A second voice (a third or sixth below) on its long notes.")
+                     : v < 0.7 ? u8("A second voice and a bass note held under the phrase.")
+                               : u8("Full chords: four voices and a bass, moving as little as possible.");
+            });
+        if (k == "arpeggio")
+            return new QSlider(proc, "arpeggio", u8("Arpeggio"), u8("Together"), u8("Broken"), [](double v) {
+                return v < 0.05 ? u8("Its chords are struck together (strummed, if you strum).")
+                                : u8("Its chords are broken, note after note, over ") + juce::String(juce::roundToInt(v * 100)) + u8("% of each chord.");
+            });
+        if (k == "sensitivity")
+            return new QSlider(proc, "sensitivity", u8("Attack sensitivity"), "Little", "A lot", [](double v) {
+                return v > 0.7 ? u8("Hears soft notes and re-plucks, but also finger noise.")
+                     : v < 0.3 ? u8("Only clear attacks.") : u8("Balanced.");
+            });
+        if (k == "scale")
+            return new QSlider(proc, "scale", "It stays in the scale", "Loosely", "Always", [](double v) {
+                return u8("In the scale ") + juce::String(juce::roundToInt(v * 100)) + u8("% of the time.");
+            });
+        if (k == "sustain")
+            return new QSlider(proc, "sustain", u8("Held notes"), u8("Lets go"), u8("Holds with you"), [](double v) {
+                return v < 0.03 ? u8("Its notes keep their own length.")
+                     : v > 0.97 ? u8("While you hold a note, it holds its own, and lets go with you.")
+                                : u8("Often holds its note as long as you hold yours (") + juce::String(juce::roundToInt(v * 100)) + " %).";
+            });
+        if (k == "bend")
+            return new QSlider(proc, "bend", u8("Bends and vibrato"), u8("Ignores"), u8("Follows"), [](double v) {
+                return v < 0.03 ? u8("Its notes stay straight (it still glides where you glide).")
+                                : u8("Follows your bends and vibrato with pitch bend (") + juce::String(juce::roundToInt(v * 100)) + " %).";
+            });
+        if (k == "velamount")
+            return new QSlider(proc, "velamount", u8("How much"), u8("Flat"), u8("Exaggerated"), [this](double v) {
+                const int m = juce::roundToInt(getParam(proc, "velmode"));
+                const juce::String what = m == 0 ? u8("your last notes, accent by accent")
+                                        : m == 1 ? u8("the phrase it quotes")
+                                                 : u8("the opposite of you (soft when you are loud)");
+                return v < 0.05 ? u8("Every note at your current level.")
+                                : u8("Follows ") + what + (v > 1.05 ? u8(", exaggerated (") : u8(" (")) + juce::String(juce::roundToInt(v * 100)) + " %).";
+            });
+        if (k == "velfixed")
+            return new QSlider(proc, "velfixed", u8("Fixed velocity"), "1", "127", [](double v) {
+                return u8("Every note at velocity ") + juce::String(juce::roundToInt(v)) + ".";
+            });
+        jassertfalse;
+        return nullptr;
+    }
 
     void buildCharacter() {
         addAndMakeVisible(character);
-        character.setTitle(u8("Its character"));
+        character.setTitle(u8("Simple"));
         character.setFocusContainerType(FocusContainerType::focusContainer);
-        auto key = [this] { return keyRoot >= 0 ? keyText(keyRoot, scaleType) : u8("the detected scale"); };
-        auto mk = [this](QSlider* q) { charSliders.add(q); character.addAndMakeVisible(q); return q; };
-        auto card = [this](QSlider* macro, std::vector<QSlider*> subs, const juce::String& opens) {
-            QCard c;
-            c.macro = macro; c.subs = std::move(subs); c.opens = opens;
-            const int i = (int)cards.size();
-            c.adjust = adjustBtns.add(new juce::TextButton(u8("Adjust: ") + opens));
-            styleButton(*c.adjust, {}, false, 13.f);
-            c.adjust->getProperties().set("left", true);
-            c.adjust->setDescription(u8("Shows the finer settings of this question."));
-            c.adjust->onClick = [this, i] { openCard = openCard == i ? -1 : i; layoutCharacter(); character.repaint(); };
-            character.addAndMakeVisible(c.adjust);
-            cards.push_back(std::move(c));
-        };
-        // 1. when
-        auto* patience = mk(new QSlider(proc, "patience", u8("When does it answer?"), u8("Plays along"), u8("At the end"), [this](double v) {
-            if (v < lpfd::Engine::kPlayAlongZone) {
-                if (getParam(proc, "groove") < 0.1f) return juce::String(u8("Plays along needs “Follows your rhythm”: for now, every note."));
-                const float bpm = proc.uiPulseBpm.load();
-                return bpm > 0.f ? u8("Plays along with you on your pulse (") + juce::String(juce::roundToInt(bpm)) + u8(" BPM), a bar behind.")
-                                 : juce::String(u8("Plays along once it finds your pulse. Until then: every note."));
-            }
-            if (v < 0.18) return u8("It answers every note, without waiting.");
-            return u8("It listens to about ") + juce::String(1 + juce::roundToInt(v * v * 15)) + u8(" notes, or ")
-                   + fmtS((float)(0.08 + 1.92 * std::pow(v, 1.5))) + u8(" of silence.");
-        }));
-        auto* interrupt = mk(new QSlider(proc, "interruption", u8("Does it cut in?"), "Never", "Often", [](double v) {
-            return v < 0.03 ? u8("Never over you: it waits for a pause, and stops if you start again.")
-                 : v < 0.5 ? u8("Sometimes (") + juce::String(juce::roundToInt(v * 200)) + u8(" % of the time), and stops if you start again.")
-                           : u8("As soon as its patience allows, even over you.");
-        }));
-        auto* groove = mk(new QSlider(proc, "groove", u8("Follows your rhythm"), u8("Free"), u8("Your groove"), [this](double v) {
-            if (v < 0.1) return juce::String(u8("Free timing: it doesn't look for a pulse."));
-            const float bpm = proc.uiPulseBpm.load();
-            const juce::String how = v > 0.7 ? u8("keeps your patterns, tight") : u8("takes your patterns, loosely");
-            return bpm > 0.f ? u8("On your pulse (") + juce::String(juce::roundToInt(bpm)) + u8(" BPM): ") + how + "."
-                             : u8("No pulse in your playing yet. Then it ") + how + ".";
-        }));
-        card(patience, {interrupt, groove}, u8("cutting in, rhythm"));
-        // 2. how close
-        auto* random = mk(new QSlider(proc, "random", u8("How close to you?"), u8("Your notes"), u8("Its own"), [key](double v) {
-            return v < 0.15 ? u8("Only what it heard from you, developed.")
-                 : v < 0.55 ? u8("Your motifs, with a few notes of its own in ") + key() + "."
-                            : u8("Mostly its own ideas, in ") + key() + ".";
-        }));
-        auto* contrast = mk(new QSlider(proc, "contrast", u8("Imitates or contradicts?"), "Imitates", "Contradicts", [](double v) {
-            return v < 0.25 ? u8("Follows your register, rhythm and contour.")
-                 : v < 0.6 ? u8("Sometimes it imitates, sometimes it opposes.")
-                           : u8("Goes the other way: other register, other rhythm.");
-        }));
-        auto* fidelity = mk(new QSlider(proc, "fidelity", u8("It quotes you"), "Snippets", "Long passages", [](double v) {
-            return v < 0.3 ? u8("Freely recombines your phrases.") : v < 0.7 ? u8("Quotes short fragments.") : u8("Quotes long passages.");
-        }));
-        auto* memory = mk(new QSlider(proc, "memory", u8("It remembers"), u8("Last notes"), "Everything", [](double v) {
-            return u8("About ") + juce::String(juce::roundToInt(8.0 * std::pow(2.0, v * 9.0))) + u8(" notes.");
-        }));
-        card(random, {contrast, fidelity, memory}, u8("imitation, quotes, memory"));
-        // 3. how much
-        auto* length = mk(new QSlider(proc, "length", u8("How much does it say?"), u8("A little"), u8("A lot"), [](double v) {
-            return u8("About ") + juce::String(juce::jmax(1, juce::roundToInt(6 * v))) + u8(" notes for every 6 it heard.");
-        }));
-        auto* feel = mk(new QSlider(proc, "humanize", "Feel", "Machine", "Human", [](double v) {
-            return v < 0.1 ? u8("Instant, strict timing, even dynamics.")
-                           : u8("Phrases like you: leans into the peak, broadens the end, breathes.");
-        }));
-        auto* chords = mk(new QSlider(proc, "chords", u8("Chords"), u8("One voice"), u8("Chords"), [](double v) {
-            return v < 0.03 ? u8("A single line (chords only when you play chords).")
-                 : v < 0.4 ? u8("A second voice on its long notes.")
-                 : v < 0.7 ? u8("A second voice and a held bass.")
-                           : u8("Full chords, moving as little as possible.");
-        }));
-        card(length, {feel, chords}, u8("feel, chords"));
-        styleButton(advancedBtn, "right", false, 14.f);
-        advancedBtn.getProperties().set("iconRight", true);
-        advancedBtn.getProperties().set("left", true);
-        advancedBtn.onClick = [this] { showView(View::Advanced); };
-        character.addAndMakeVisible(advancedBtn);
+        charQ(character, "patience");
+        charQ(character, "random");
+        charQ(character, "length");
+        simpleNote.setText(u8("Each question is the main setting of a group. Expert has the finer ones; switching changes no setting."),
+                           juce::dontSendNotification);
+        simpleNote.setFont(lookOf(*this).body(13.f));
+        simpleNote.setJustificationType(juce::Justification::topLeft);
+        simpleNote.setMinimumHorizontalScale(1.f);
+        character.addAndMakeVisible(simpleNote);
+        for (auto* b : {&simpleBtn, &expertBtn}) {
+            styleButton(*b, {}, false, 15.f);
+            b->setRadioGroupId(4711);
+            b->setClickingTogglesState(true);
+            addAndMakeVisible(b);
+        }
+        simpleBtn.setDescription(u8("The three questions."));
+        expertBtn.setDescription(u8("Every setting, by category."));
+        simpleBtn.onClick = [this] { if (simpleBtn.getToggleState()) { settings.expert = false; settings.save(); showMain(); } };
+        expertBtn.onClick = [this] { if (expertBtn.getToggleState()) { settings.expert = true; settings.save(); showMain(); } };
     }
 
     void layoutCharacter() {
         auto r = character.getLocalBounds().reduced(14, 0);
-        r.removeFromTop(42);
-        advancedBtn.setBounds(character.getLocalBounds().removeFromBottom(48).reduced(10, 4));
-        r.removeFromBottom(50);
-        for (int i = 0; i < (int)cards.size(); ++i) {
-            auto& c = cards[(size_t)i];
-            const bool open = openCard == i;
-            c.macro->setBounds(r.removeFromTop(70));
-            auto row = r.removeFromTop(34);
-            c.adjust->setButtonText(open ? u8("Done") : u8("Adjust: ") + c.opens);
-            c.adjust->setBounds(row.removeFromLeft(open ? 90 : juce::jmin(row.getWidth(), 300)).reduced(0, 2));
-            c.adjust->setToggleState(open, juce::dontSendNotification);
-            for (auto* q : c.subs) {
-                q->setVisible(open);
-                if (open) q->setBounds(r.removeFromTop(68).withTrimmedLeft(16));
-            }
-            r.removeFromTop(6);
-        }
+        r.removeFromTop(10);
+        for (auto* q : charSliders) { q->setBounds(r.removeFromTop(78)); r.removeFromTop(14); }
+        simpleNote.setColour(juce::Label::textColourId, lookOf(*this).pal().muted);
+        simpleNote.setBounds(r.removeFromTop(60));
     }
 
-    // ================================================================ right: advanced
+    // ================================================================ right: Expert
     juce::Viewport advView;
     juce::Component advInner;
-    juce::TextButton advBack{"Back"}, routeBack{"Back"};
+    juce::TextButton routeBack{"Back"};
     std::unique_ptr<ui::Choice> earChoice, gridChoice, sourceChoice, bendChoice;
     std::unique_ptr<RangeSlider> band, loudRange;
     std::unique_ptr<ScaleKeys> scaleKeys;
@@ -1245,284 +1382,240 @@ private:
             g.drawRect(r.toFloat(), p.lineW);
         }
     } strip;
-    struct Heading : juce::Component {
-        juce::String t;
-        void paint(juce::Graphics& g) override {
-            auto& L = lookOf(*this);
-            g.setColour(L.pal().line);
-            g.fillRect(0, 0, getWidth(), (int)L.pal().lineW);
-            ui::text(g, t, getLocalBounds().withTrimmedTop(6), L.mono(13.f), L.pal().fg);
+    // two labelled boxes side by side (range, channels)
+    struct Pair : juce::Component {
+        juce::Label la, lb;
+        juce::Component *a = nullptr, *b = nullptr;
+        void resized() override {
+            const int cw = (getWidth() - 10) / 2;
+            la.setBounds(0, 0, cw, 22); lb.setBounds(cw + 10, 0, cw, 22);
+            if (a) a->setBounds(0, 24, cw, 44);
+            if (b) b->setBounds(cw + 10, 24, cw, 44);
         }
     };
-    juce::OwnedArray<Heading> headings;
-    juce::OwnedArray<juce::Label> advLabels;
+    Pair rangePair, chanPair;
+    // a category's header: + / −, its name, and a summary of its settings
+    struct CatHeader : juce::Button {
+        juce::String summary;
+        bool open = false;
+        CatHeader(const juce::String& n) : juce::Button(n) { setTitle(n); }
+        void paintButton(juce::Graphics& g, bool over, bool) override {
+            auto& L = lookOf(*this);
+            const auto& p = L.pal();
+            if (over) { g.setColour(p.fg.withAlpha(0.05f)); g.fillRect(getLocalBounds()); }
+            g.setColour(p.line);
+            g.fillRect(0, getHeight() - (int)p.lineW, getWidth(), (int)p.lineW);
+            auto r = getLocalBounds().reduced(4, 0);
+            ui::text(g, open ? u8("−") : "+", r.removeFromLeft(22), L.mono(16.f), p.fg);
+            ui::text(g, summary, r.removeFromRight(juce::jmin(190, r.getWidth() / 2)), L.body(12.5f), p.muted, juce::Justification::centredRight);
+            ui::text(g, getButtonText(), r, L.body(15.f, true), p.fg);
+            if (hasKeyboardFocus(false)) { g.setColour(p.focus); g.drawRect(getLocalBounds(), 2); }
+        }
+    };
+    struct Row { juce::Component* c; int h; std::function<juce::String()> notNow; };   // notNow: why it doesn't apply ("" = it does)
+    struct Category { CatHeader* header; std::vector<Row> rows; juce::Label* why; std::function<juce::String()> summary; };
+    juce::OwnedArray<CatHeader> catHeaders;
+    juce::OwnedArray<juce::Label> catWhy;
+    std::vector<Category> cats;
 
     juce::Label* advLabel(const juce::String& t, bool bold, float size = 15.f) {
-        auto* l = advLabels.add(new juce::Label({}, t));
+        auto* l = new juce::Label({}, t);
         l->setFont(lookOf(*this).body(size, bold));
         l->setJustificationType(juce::Justification::topLeft);
-        l->setMinimumHorizontalScale(0.9f);
-        advInner.addAndMakeVisible(l);
+        l->setMinimumHorizontalScale(1.f);   // (wraps rather than squeezes)
         return l;
     }
 
-    // Three groups (what it hears, how it plays, connection). A setting that does not apply
-    // right now is hidden, and the group says which and why; "Show all" brings everything back.
-    QSlider *sensQ = nullptr, *velAmountQ = nullptr, *velFixedQ = nullptr, *sustainQ = nullptr, *bendQ = nullptr,
-            *chordsQ = nullptr, *arpQ = nullptr, *scaleLockQ = nullptr;
-    juce::TextButton showAllBtn{u8("Show all")};
-    bool showAll = false;
-    juce::Label *hiddenHears = nullptr, *hiddenPlays = nullptr, *hiddenConn = nullptr;
-    juce::Label *lowLbl = nullptr, *highLbl = nullptr, *inLbl = nullptr, *outLbl = nullptr;
-    juce::String advSignature;
-
     void buildAdvanced() {
         addChildComponent(advanced);
-        advanced.setTitle(u8("Settings"));
+        advanced.setTitle(u8("Expert"));
         advanced.setFocusContainerType(FocusContainerType::focusContainer);
-        styleButton(advBack, "left", false, 14.f);
-        advBack.setTitle(u8("Back to character"));
-        advBack.onClick = [this] { showView(View::Character); };
-        advanced.addAndMakeVisible(advBack);
-        styleButton(showAllBtn, {}, false, 13.f);
-        showAllBtn.setClickingTogglesState(true);
-        showAllBtn.setDescription(u8("Also shows the settings that don't apply right now."));
-        showAllBtn.onClick = [this] { showAll = showAllBtn.getToggleState(); advSignature = {}; layoutAdvanced(); };
-        advanced.addAndMakeVisible(showAllBtn);
         advanced.addAndMakeVisible(advView);
         advView.setViewedComponent(&advInner, false);
         advView.setScrollBarsShown(true, false);
+        auto addQ = [this](const char* id) { auto* q = advSliders.add(makeQ(id)); advInner.addChildComponent(q); return q; };
+        auto add = [this](juce::Component& c) { advInner.addChildComponent(c); return &c; };
+        const auto src = [this] { return juce::roundToInt(getParam(proc, "source")); };
+        const auto vm = [this] { return juce::roundToInt(getParam(proc, "velmode")); };
+        auto category = [this](const juce::String& name, std::vector<Row> rows, std::function<juce::String()> summary) {
+            const int i = (int)cats.size();
+            auto* h = catHeaders.add(new CatHeader(name));
+            h->onClick = [this, i] { settings.openCats ^= (1 << i); settings.save(); layoutAdvanced(); };
+            advInner.addAndMakeVisible(h);
+            auto* why = catWhy.add(advLabel({}, false, 12.5f));
+            advInner.addChildComponent(why);
+            cats.push_back({h, std::move(rows), why, std::move(summary)});
+        };
+        auto pct = [this](const char* id) { return juce::String(juce::roundToInt(getParam(proc, id) * 100)) + " %"; };
 
-        auto heading = [this](const juce::String& t) { auto* h = headings.add(new Heading()); h->t = t; advInner.addAndMakeVisible(h); };
-        auto addQ = [this](QSlider* q) { advSliders.add(q); advInner.addAndMakeVisible(q); return q; };
-        auto hiddenNote = [this] { auto* l = advLabel({}, false, 12.5f); l->setColour(juce::Label::textColourId, lookOf(*this).pal().muted); return l; };
-
-        // ---- what it hears
-        heading(u8("WHAT IT HEARS"));
+        // 1. when it answers
+        gridChoice = std::make_unique<ui::Choice>(*proc.apvts.getParameter("grid"), u8("On the song's grid"),
+                                                  juce::StringArray{"Free", "1/4", "1/8", "1/16", "Auto"});
+        gridChoice->labelHeight = 24;
+        category(u8("When it answers"), {{addQ("patience"), 78, {}}, {addQ("interruption"), 78, {}}, {addQ("groove"), 78, {}},
+                                         {addQ("length"), 78, {}}, {add(*gridChoice), 70, {}}},
+                 [this] {
+                     const int g = juce::roundToInt(getParam(proc, "grid"));
+                     const char* gn[] = {"free time", "on 1/4", "on 1/8", "on 1/16", "grid: auto"};
+                     return u8("after ") + fmtS((float)(0.08 + 1.92 * std::pow(getParam(proc, "patience"), 1.5f))) + u8(" · ") + u8(gn[juce::jlimit(0, 4, g)]);
+                 });
+        // 2. imitation
+        category(u8("Imitation"), {{addQ("contrast"), 78, {}}, {addQ("random"), 78, {}}, {addQ("fidelity"), 78, {}}, {addQ("memory"), 78, {}}},
+                 [this] { return (getParam(proc, "contrast") < 0.4f ? u8("imitates") : u8("contradicts")) + u8(" · its own notes ")
+                                 + juce::String(juce::roundToInt(getParam(proc, "random") * 100)) + " %"; });
+        // 3. feel and expression
+        velChoice = std::make_unique<ui::Choice>(*proc.apvts.getParameter("velmode"), u8("Dynamics of its notes"),
+                                                 juce::StringArray{u8("Follows you"), u8("Imitates"), u8("Opposite"), u8("Fixed")});
+        velChoice->labelHeight = 24;
+        velAutoBtn.getProperties().set("desc", u8("Learns how soft and loud you play. Off: set it below."));
+        velAutoBtn.getProperties().set("topAlign", true);
+        velAutoBtn.setDescription(u8("Learns how soft and loud you play. Off: set it below."));
+        velAutoAtt = std::make_unique<ButtonAtt>(proc.apvts, "velauto", velAutoBtn);
+        loudRange = makeLoudRange(proc);
+        bendChoice = std::make_unique<ui::Choice>(*proc.apvts.getParameter("bendrange"), u8("Your synth's bend range (semitones), for its glides"),
+                                                  juce::StringArray{u8("±2"), u8("±12"), u8("±24"), u8("±48")});
+        bendChoice->labelHeight = 24;
+        category(u8("Feel and expression"),
+                 {{addQ("humanize"), 78, {}},
+                  {add(*velChoice), 70, {}},
+                  {addQ("velamount"), 78, [vm] { return vm() == 3 ? u8("how much: not with Fixed") : juce::String(); }},
+                  {addQ("velfixed"), 78, [vm] { return vm() != 3 ? u8("fixed velocity: only with Fixed") : juce::String(); }},
+                  {add(velAutoBtn), 52, [vm, src] { return src() == 1 ? u8("soft and loud: only by ear") : vm() == 3 ? u8("soft and loud: not with Fixed") : juce::String(); }},
+                  {loudRange.get(), 100, [this, vm, src] {
+                       return src() == 1 || vm() == 3 ? u8("your loudness range: only by ear, not with Fixed")
+                            : getParam(proc, "velauto") > 0.5f ? u8("your loudness range: it learns it by itself") : juce::String(); }},
+                  {addQ("sustain"), 78, {}}, {addQ("bend"), 78, {}}, {add(*bendChoice), 70, {}},
+                  {addQ("chords"), 78, {}}, {addQ("arpeggio"), 78, {}}},
+                 [this, pct] { return u8("feel ") + pct("humanize") + u8(" · chords ") + pct("chords"); });
+        advInner.addChildComponent(*loudRange);
+        // 4. ear
         earChoice = std::make_unique<ui::Choice>(*proc.apvts.getParameter("mode"), u8("Listening type"),
                                                  juce::StringArray{"Instrument", "Bright"},
                                                  juce::StringArray{u8("Guitar, keys, bass, chords · 55 Hz – 2 kHz"), u8("Voice, birds · 100 Hz – 10 kHz")});
-        // picking a listening type also sets its usual band (it can be moved afterwards)
         earChoice->onPick = [this](int i) {
             setParam(proc, "lowcut", i == 1 ? 100.f : 55.f);
             setParam(proc, "highcut", i == 1 ? 10000.f : 2000.f);
         };
-        advInner.addAndMakeVisible(*earChoice);
         band = makeFreqRange(proc);
-        advInner.addAndMakeVisible(*band);
-        sensQ = addQ(new QSlider(proc, "sensitivity", u8("Attack sensitivity"), "Little", "A lot", [](double v) {
-            return v > 0.7 ? u8("Hears soft notes and re-plucks, but also finger noise.")
-                 : v < 0.3 ? u8("Only clear attacks.") : u8("Balanced.");
-        }));
+        advInner.addChildComponent(*band);
+        auto byEar = [src](const juce::String& what) { return [src, what] { return src() == 1 ? what + u8(": it listens to MIDI only") : juce::String(); }; };
+        category(u8("Ear"), {{add(*earChoice), 56, byEar(u8("listening type"))}, {band.get(), 100, byEar(u8("pitches"))},
+                             {addQ("sensitivity"), 78, byEar(u8("attack sensitivity"))}},
+                 [this, src] { return src() == 1 ? u8("MIDI only") : (getParam(proc, "mode") > 0.5f ? u8("Bright · ") : u8("Instrument · "))
+                                      + hzText(getParam(proc, "lowcut")) + u8("–") + hzText(getParam(proc, "highcut")); });
+        // 5. scale
         scaleChoice = std::make_unique<ui::Choice>(*proc.apvts.getParameter("scalemode"), u8("The scale it answers in"),
                                                    juce::StringArray{u8("Auto"), u8("Free"), u8("Fixed"), u8("Custom")});
         scaleChoice->labelHeight = 24;
-        advInner.addAndMakeVisible(*scaleChoice);
         scaleKeys = std::make_unique<ScaleKeys>(proc);
-        advInner.addAndMakeVisible(*scaleKeys);
-        scaleLockQ = addQ(new QSlider(proc, "scale", "It stays in the scale", "Loosely", "Always", [](double v) {
-            return u8("In the scale ") + juce::String(juce::roundToInt(v * 100)) + u8("% of the time.");
-        }));
-        hiddenHears = hiddenNote();
-
-        // ---- how it plays
-        heading(u8("HOW IT PLAYS"));
-        velChoice = std::make_unique<ui::Choice>(*proc.apvts.getParameter("velmode"), u8("Dynamics of its notes"),
-                                                 juce::StringArray{u8("Follows you"), u8("Imitates"), u8("Opposite"), u8("Fixed")});
-        velChoice->labelHeight = 24;
-        advInner.addAndMakeVisible(*velChoice);
-        velAmountQ = addQ(new QSlider(proc, "velamount", u8("How much"), u8("Flat"), u8("Exaggerated"), [this](double v) {
-            const int m = juce::roundToInt(getParam(proc, "velmode"));
-            const juce::String what = m == 0 ? u8("your last notes, accent by accent")
-                                    : m == 1 ? u8("the phrase it quotes")
-                                             : u8("the opposite of you (soft when you are loud)");
-            return v < 0.05 ? u8("Every note at your current level.")
-                            : u8("Follows ") + what + (v > 1.05 ? u8(", exaggerated (") : u8(" (")) + juce::String(juce::roundToInt(v * 100)) + " %).";
-        }));
-        velFixedQ = addQ(new QSlider(proc, "velfixed", u8("Fixed velocity"), "1", "127", [](double v) {
-            return u8("Every note at velocity ") + juce::String(juce::roundToInt(v)) + ".";
-        }));
-        velAutoBtn.getProperties().set("desc", u8("Learns how soft and loud you play. Off: set it below."));
-        velAutoBtn.getProperties().set("topAlign", true);
-        velAutoBtn.setDescription(u8("Learns how soft and loud you play. Off: set it below."));
-        advInner.addAndMakeVisible(velAutoBtn);
-        velAutoAtt = std::make_unique<ButtonAtt>(proc.apvts, "velauto", velAutoBtn);
-        loudRange = makeLoudRange(proc);
-        advInner.addAndMakeVisible(*loudRange);
-        sustainQ = addQ(new QSlider(proc, "sustain", u8("Held notes"), u8("Lets go"), u8("Holds with you"), [](double v) {
-            return v < 0.03 ? u8("Its notes keep their own length.")
-                 : v > 0.97 ? u8("While you hold a note, it holds its own, and lets go with you.")
-                            : u8("Often holds its note as long as you hold yours (") + juce::String(juce::roundToInt(v * 100)) + " %).";
-        }));
-        bendQ = addQ(new QSlider(proc, "bend", u8("Bends and vibrato"), u8("Ignores"), u8("Follows"), [](double v) {
-            return v < 0.03 ? u8("Its notes stay straight (it still glides where you glide).")
-                            : u8("Follows your bends and vibrato with pitch bend (") + juce::String(juce::roundToInt(v * 100)) + " %).";
-        }));
-        bendChoice = std::make_unique<ui::Choice>(*proc.apvts.getParameter("bendrange"), u8("Your synth's bend range (semitones), for its glides"),
-                                                  juce::StringArray{u8("±2"), u8("±12"), u8("±24"), u8("±48")});
-        bendChoice->labelHeight = 24;
-        advInner.addAndMakeVisible(*bendChoice);
-        chordsQ = addQ(new QSlider(proc, "chords", u8("Chords"), u8("One voice"), u8("Chords"), [](double v) {
-            return v < 0.03 ? u8("A single line (it answers your chords with chords).")
-                 : v < 0.4 ? u8("A second voice (a third or sixth below) on its long notes.")
-                 : v < 0.7 ? u8("A second voice and a bass note held under the phrase.")
-                           : u8("Full chords: four voices and a bass, moving as little as possible.");
-        }));
-        arpQ = addQ(new QSlider(proc, "arpeggio", u8("Arpeggio"), u8("Together"), u8("Broken"), [](double v) {
-            return v < 0.05 ? u8("Its chords are struck together (strummed, if you strum).")
-                            : u8("Its chords are broken, note after note, over ") + juce::String(juce::roundToInt(v * 100)) + u8("% of each chord.");
-        }));
+        const auto sm = [this] { return juce::roundToInt(getParam(proc, "scalemode")); };
+        category(u8("Scale"), {{add(*scaleChoice), 70, {}},
+                               {scaleKeys.get(), 116, [sm] { return sm() < 2 ? u8("the keyboard: only with Fixed or Custom") : juce::String(); }},
+                               {addQ("scale"), 78, [sm] { return sm() == 1 ? u8("staying in the scale: Free has no scale") : juce::String(); }}},
+                 [this, sm] { const int m = sm(); return m == 1 ? u8("free") : m == 2 ? u8("fixed") : m == 3 ? u8("custom")
+                                                    : u8("auto · ") + (keyRoot >= 0 ? keyText(keyRoot, scaleType) : u8("listening")); });
+        advInner.addChildComponent(*scaleKeys);
+        // 6. range
         strip.proc = &proc;
-        advInner.addAndMakeVisible(strip);
         auto fillBox = [this](juce::ComboBox& b, const char* id, const juce::String& title) {
             for (int m = 24; m <= 108; m += 12) b.addItem(noteName(m), m + 1);
             b.setTitle(title);
             b.onChange = [this, &b, id] { setParam(proc, id, (float)(b.getSelectedId() - 1)); strip.repaint(); };
-            advInner.addAndMakeVisible(b);
         };
-        lowLbl = advLabel(u8("Its lowest note"), true);
-        highLbl = advLabel(u8("Its highest note"), true);
         fillBox(lowBox, "low", u8("Lowest note"));
         fillBox(highBox, "high", u8("Highest note"));
-        hiddenPlays = hiddenNote();
-
-        // ---- connection
-        heading(u8("CONNECTION"));
+        auto pair = [this](Pair& pr, const juce::String& a, const juce::String& b, juce::Component& ca, juce::Component& cb) {
+            for (auto* l : {&pr.la, &pr.lb}) { l->setFont(lookOf(*this).body(15.f, true)); pr.addAndMakeVisible(l); }
+            pr.la.setText(a, juce::dontSendNotification);
+            pr.lb.setText(b, juce::dontSendNotification);
+            pr.a = &ca; pr.b = &cb;
+            pr.addAndMakeVisible(ca); pr.addAndMakeVisible(cb);
+            advInner.addChildComponent(pr);
+        };
+        pair(rangePair, u8("Its lowest note"), u8("Its highest note"), lowBox, highBox);
+        category(u8("Its range"), {{add(strip), 34, {}}, {&rangePair, 70, {}}},
+                 [this] { return noteName(juce::roundToInt(getParam(proc, "low"))) + u8(" – ") + noteName(juce::roundToInt(getParam(proc, "high"))); });
+        // 7. MIDI
         sourceChoice = std::make_unique<ui::Choice>(*proc.apvts.getParameter("source"), u8("It listens to"),
                                                     juce::StringArray{"Audio", "MIDI", "Audio + MIDI"});
         sourceChoice->labelHeight = 24;
-        advInner.addAndMakeVisible(*sourceChoice);
-        inLbl = advLabel(u8("Listens to channel"), true);
-        outLbl = advLabel(u8("Answers on channel"), true);
         inBox.addItem("All", 1);
         for (int i = 1; i <= 16; ++i) inBox.addItem(juce::String(i), i + 1);
         inBox.setTitle(u8("MIDI channel it listens to"));
-        advInner.addAndMakeVisible(inBox);
         inAtt = std::make_unique<ComboAtt>(proc.apvts, "midiin", inBox);
         for (int i = 1; i <= 16; ++i) outBox.addItem(juce::String(i), i);
         outBox.setTitle(u8("MIDI channel for answers"));
         outBox.onChange = [this] { setParam(proc, "channel", (float)outBox.getSelectedId()); };
-        advInner.addAndMakeVisible(outBox);
+        pair(chanPair, u8("Listens to channel"), u8("Answers on channel"), inBox, outBox);
         thruBtn.getProperties().set("desc", u8("One synth plays both your notes and its answers."));
         thruBtn.getProperties().set("topAlign", true);
         thruBtn.setDescription(u8("One synth plays both your notes and its answers."));
-        advInner.addAndMakeVisible(thruBtn);
         thruAtt = std::make_unique<ButtonAtt>(proc.apvts, "thru", thruBtn);
-        gridChoice = std::make_unique<ui::Choice>(*proc.apvts.getParameter("grid"), u8("Lock to the song's grid"),
-                                                  juce::StringArray{"Free", "1/4", "1/8", "1/16"});
-        gridChoice->labelHeight = 24;
-        advInner.addAndMakeVisible(*gridChoice);
-        hiddenConn = hiddenNote();
-    }
-
-    // what applies right now (and so what is shown)
-    struct AdvShown { bool sens, keys, lock, velAmount, velFixed, velAuto, loud, inCh, thru; };
-    AdvShown advShown() const {
-        const int sm = juce::roundToInt(getParam(proc, "scalemode")), vm = juce::roundToInt(getParam(proc, "velmode"));
-        const int src = juce::roundToInt(getParam(proc, "source"));
-        const bool audio = src != 1, midi = src != 0, a = showAll;
-        AdvShown s;
-        s.sens = a;                                   // set by listening (Listen again)
-        s.keys = a || sm == 2 || sm == 3;             // the keyboard: only to fix or pick notes
-        s.lock = a || sm != 1;                        // no scale, nothing to stay in
-        s.velAmount = a || vm != 3;
-        s.velFixed = a || vm == 3;
-        s.velAuto = a || (audio && vm != 3);          // your loudness, by ear
-        s.loud = a || (audio && vm != 3 && getParam(proc, "velauto") < 0.5f);
-        s.inCh = a || midi;
-        s.thru = a || midi;
-        return s;
+        category(u8("MIDI"), {{add(*sourceChoice), 70, {}}, {&chanPair, 70, {}},
+                              {add(thruBtn), 52, [src] { return src() == 0 ? u8("MIDI thru: it listens to audio only") : juce::String(); }}},
+                 [this] {
+                     const int in = juce::roundToInt(getParam(proc, "midiin"));
+                     return u8("in ") + (in == 0 ? juce::String("all") : juce::String(in)) + u8(" · out ") + juce::String(juce::roundToInt(getParam(proc, "channel")));
+                 });
     }
 
     void layoutAdvanced() {
-        auto top = advanced.getLocalBounds().removeFromTop(56).reduced(10, 6);
-        advBack.setBounds(top.removeFromLeft(110));
-        showAllBtn.setBounds(top.removeFromRight(100));
-        advView.setBounds(advanced.getLocalBounds().withTrimmedTop(58).reduced(2, 2));
-        const auto sh = advShown();
+        advView.setBounds(advanced.getLocalBounds().reduced(2, 4));
         const int w = advView.getWidth() - 12;
-        int y = 4;
-        auto place = [&](juce::Component& c, int h, bool show = true) {
-            c.setVisible(show);
-            if (show) { c.setBounds(14, y, w - 28, h); y += h + 8; }
-        };
-        auto note = [&](juce::Label* l, const juce::StringArray& hidden) {
-            l->setColour(juce::Label::textColourId, lookOf(*this).pal().muted);
-            l->setText(hidden.isEmpty() ? juce::String() : u8("Hidden: ") + hidden.joinIntoString("; ") + ".", juce::dontSendNotification);
-            const int lines = hidden.isEmpty() ? 0 : 1 + (int)(l->getText().length() / 52);
-            place(*l, 18 * lines, !hidden.isEmpty());
-        };
-        int hi = 0;
-        // what it hears
-        place(*headings[hi++], 28);
-        place(*earChoice, 56);
-        place(*band, 100);
-        place(*sensQ, 74, sh.sens);
-        place(*scaleChoice, 70);
-        place(*scaleKeys, 116, sh.keys);
-        place(*scaleLockQ, 74, sh.lock);
-        {
-            juce::StringArray h;
-            if (!sh.sens) h.add(u8("attack sensitivity (Listen again sets it)"));
-            if (!sh.keys) h.add(u8("the scale keyboard (with Fixed or Custom)"));
-            if (!sh.lock) h.add(u8("staying in the scale (no scale with Free)"));
-            note(hiddenHears, h);
-        }
-        // how it plays
-        place(*headings[hi++], 28);
-        place(*velChoice, 70);
-        place(*velAmountQ, 74, sh.velAmount);
-        place(*velFixedQ, 74, sh.velFixed);
-        place(velAutoBtn, 52, sh.velAuto);
-        place(*loudRange, 100, sh.loud);
-        place(*sustainQ, 74);
-        place(*bendQ, 74);
-        place(*bendChoice, 70);
-        place(*chordsQ, 74);
-        place(*arpQ, 74);
-        place(strip, 34);
-        {
-            const int cw = (w - 28 - 10) / 2;
-            lowLbl->setBounds(14, y, cw, 22); highLbl->setBounds(14 + cw + 10, y, cw, 22); y += 24;
-            lowBox.setBounds(14, y, cw, 44); highBox.setBounds(14 + cw + 10, y, cw, 44); y += 52;
-        }
-        {
-            juce::StringArray h;
-            if (!sh.velFixed) h.add(u8("fixed velocity (with Fixed)"));
-            if (!sh.velAmount) h.add(u8("how much (not with Fixed)"));
-            if (!sh.velAuto) h.add(u8("your loudness range (by ear only)"));
-            else if (!sh.loud) h.add(u8("your loudness range (learnt by itself)"));
-            note(hiddenPlays, h);
-        }
-        // connection
-        place(*headings[hi++], 28);
-        place(*sourceChoice, 70);
-        {
-            const int cw = (w - 28 - 10) / 2;
-            inLbl->setVisible(sh.inCh); inBox.setVisible(sh.inCh);
-            const int ox = sh.inCh ? 14 + cw + 10 : 14;   // (alone, the answer channel moves left)
-            inLbl->setBounds(14, y, cw, 22); outLbl->setBounds(ox, y, cw, 22); y += 24;
-            inBox.setBounds(14, y, cw, 44); outBox.setBounds(ox, y, cw, 44); y += 52;
-        }
-        place(thruBtn, 52, sh.thru);
-        place(*gridChoice, 70);
-        {
-            juce::StringArray h;
-            if (!sh.inCh) h.add(u8("the MIDI channel it listens to, MIDI thru (it listens to audio)"));
-            note(hiddenConn, h);
+        int y = 0;
+        const auto& p = lookOf(*this).pal();
+        for (int i = 0; i < (int)cats.size(); ++i) {
+            auto& c = cats[(size_t)i];
+            const bool open = (settings.openCats >> i) & 1;
+            c.header->open = open;
+            c.header->summary = c.summary ? c.summary() : juce::String();
+            c.header->setBounds(6, y, w - 12, 46);
+            c.header->setDescription(open ? u8("Open. Click to close.") : u8("Closed: ") + c.header->summary);
+            c.header->repaint();
+            y += 46;
+            juce::StringArray why;
+            if (open) y += 10;
+            for (auto& r : c.rows) {
+                r.c->setVisible(open);
+                const juce::String reason = r.notNow ? r.notNow() : juce::String();
+                r.c->setEnabled(reason.isEmpty());
+                r.c->setAlpha(reason.isEmpty() ? 1.f : 0.38f);
+                if (reason.isNotEmpty()) why.add(reason);
+                if (open) { r.c->setBounds(20, y, w - 34, r.h); y += r.h + 8; }
+            }
+            c.why->setColour(juce::Label::textColourId, p.muted);
+            c.why->setText(why.isEmpty() ? juce::String() : u8("Greyed: ") + why.joinIntoString("; ") + ".", juce::dontSendNotification);
+            const bool showWhy = open && !why.isEmpty();
+            c.why->setVisible(showWhy);
+            if (showWhy) {
+                const int lines = 1 + c.why->getText().length() / 50;
+                c.why->setBounds(20, y, w - 34, 18 * lines);
+                y += 18 * lines + 6;
+            }
+            if (open) y += 6;
         }
         advInner.setSize(w, y + 10);
         advSignature = advSignatureNow();
     }
 
+    juce::String advSignature;
     juce::String advSignatureNow() const {
-        const auto s = advShown();
-        const bool b[] = {s.sens, s.keys, s.lock, s.velAmount, s.velFixed, s.velAuto, s.loud, s.inCh, s.thru};
         juce::String r;
-        for (bool x : b) r << (x ? "1" : "0");
+        for (auto& c : cats) {
+            for (auto& row : c.rows) r << ((row.notNow && row.notNow().isNotEmpty()) ? "0" : "1");
+            r << (c.summary ? c.summary() : juce::String());
+        }
         return r;
     }
 
+public:
+    void showMain() {
+        simpleBtn.setToggleState(!settings.expert, juce::dontSendNotification);
+        expertBtn.setToggleState(settings.expert, juce::dontSendNotification);
+        showView(settings.expert ? View::Advanced : View::Character);
+    }
+
+private:
     void syncAdvancedBoxes() {
         const int lo = juce::roundToInt(getParam(proc, "low")), hi = juce::roundToInt(getParam(proc, "high"));
         auto pick = [](juce::ComboBox& b, int m) {
@@ -1546,8 +1639,8 @@ private:
         routing.setTitle("Routing");
         routing.setFocusContainerType(FocusContainerType::focusContainer);
         styleButton(routeBack, "left", false, 14.f);
-        routeBack.setTitle(u8("Back to character"));
-        routeBack.onClick = [this] { showView(View::Character); };
+        routeBack.setTitle(u8("Back"));
+        routeBack.onClick = [this] { showMain(); };
         routing.addAndMakeVisible(routeBack);
         styleButton(testBtn, "play", true, 15.f);
         testBtn.setDescription(u8("Sends a C4 on the output channel. You should hear it from your synth."));
@@ -1660,18 +1753,13 @@ private:
     }
 
     void paintRightHeader(juce::Graphics& g, ui::Look& L, const ui::Palette& p) {
-        auto off = rightR;
-        if (currentView == View::Character) {
-            ui::text(g, u8("Its character"), juce::Rectangle<int>(off.getX() + 14, off.getY() + 10, 140, 24), L.body(16.f, true), p.fg);
-            ui::text(g, u8("· three questions"), juce::Rectangle<int>(off.getX() + 140, off.getY() + 10, 220, 24), L.body(14.f), p.muted);
+        juce::ignoreUnused(L);
+        if (currentView != View::Routing) {
             g.setColour(p.line);
-            g.fillRect(off.getX(), off.getBottom() - 50, off.getWidth(), (int)p.lineW);
-        } else if (currentView == View::Advanced) {
-            ui::text(g, u8("Settings"), juce::Rectangle<int>(off.getX() + 130, off.getY() + 6, 120, 44), L.body(16.f, true), p.fg);
-        }
-        if (currentView != View::Character) {
+            g.fillRect(rightR.getX(), rightR.getY() + 48, rightR.getWidth(), (int)p.lineW);
+        } else {
             g.setColour(p.line);
-            g.fillRect(off.getX(), off.getY() + 56, off.getWidth(), (int)p.lineW);
+            g.fillRect(rightR.getX(), rightR.getY() + 56, rightR.getWidth(), (int)p.lineW);
         }
     }
 
@@ -1681,7 +1769,9 @@ public:
         character.setVisible(v == View::Character);
         advanced.setVisible(v == View::Advanced);
         routing.setVisible(v == View::Routing);
-        if (v == View::Advanced) syncAdvancedBoxes();
+        simpleBtn.setVisible(v != View::Routing);
+        expertBtn.setVisible(v != View::Routing);
+        if (v == View::Advanced) { syncAdvancedBoxes(); layoutAdvanced(); }
         repaint();
     }
 
@@ -1872,7 +1962,7 @@ private:
             setParam(proc, "lowcut", lo);
             setParam(proc, "highcut", hi);
         }
-        auto toSettings = [this] { closeWelcome(true); showView(View::Advanced); };
+        auto toSettings = [this] { closeWelcome(true); settings.expert = true; settings.save(); showMain(); };
         const juce::String playText = src == 1 ? u8("A MIDI keyboard") : src == 2 ? u8("Audio and a MIDI keyboard")
                                     : bright ? u8("High sounds: birds, whistles or voice") : u8("An instrument, by ear");
         findings.push_back({u8("You play"), playText, [this] { pickSource(); }, u8("Change")});
@@ -1890,7 +1980,7 @@ private:
         const float bpm = proc.uiPulseBpm.load();
         if (bpm > 0.f && getParam(proc, "groove") < 0.3f) setParam(proc, "groove", 0.5f);
         findings.push_back({u8("Rhythm"), bpm > 0.f ? u8("A pulse at ") + juce::String(juce::roundToInt(bpm)) + u8(" · it follows it") : u8("Free · no steady pulse"),
-                            [this] { closeWelcome(true); openCard = 0; layoutCharacter(); showView(View::Character); }, u8("Adjust")});
+                            [this] { closeWelcome(true); settings.expert = true; settings.openCats |= 1; settings.save(); layoutAdvanced(); showMain(); }, u8("Adjust")});
         findings.push_back({u8("Answers"), u8("MIDI channel ") + juce::String(juce::roundToInt(getParam(proc, "channel"))) + u8(" · route it to a synth"),
                             [this] { closeWelcome(true); showView(View::Routing); }, u8("Check")});
         setLearn(Learn::Done);
@@ -2030,7 +2120,7 @@ private:
     // ================================================================ dialogs (help, display)
     Overlay help, display;
     juce::OwnedArray<juce::Component> helpItems;
-    juce::TextButton helpClose, displayClose, helpWelcome{u8("Listen again")}, helpDiag{u8("Routing check")};
+    juce::TextButton helpClose, displayClose, helpWelcome{u8("Run the guided setup again")}, helpDiag{u8("Routing check")};
     juce::OwnedArray<juce::TextButton> themeBtns, sizeBtns;
     juce::OwnedArray<juce::ToggleButton> displayToggles;
     juce::Rectangle<int> dialogR;

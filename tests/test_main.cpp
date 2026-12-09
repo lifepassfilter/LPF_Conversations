@@ -498,7 +498,7 @@ static void testNoAllocAndFuzz(uint32_t seed = 7) {
         p.patience = u(rng); p.interruption = u(rng); p.length = 0.25f + 1.75f * u(rng);
         p.memory = u(rng); p.fidelity = u(rng); p.contrast = u(rng); p.scaleLock = u(rng);
         p.rangeLow = 20 + (int)(u(rng) * 60); p.rangeHigh = p.rangeLow + (int)(u(rng) * 50);
-        p.sensitivity = u(rng); p.grid = run % 4; p.channel = 1 + run % 16;
+        p.sensitivity = u(rng); p.grid = run % 5; p.channel = 1 + run % 16;
         p.bright = run % 3 == 1; p.randomness = u(rng); p.humanize = u(rng);
         p.velMode = run % 4; p.velAmount = 2.f * u(rng); p.velAuto = run % 3 != 0;
         p.scaleMode = run % 4; p.scaleRoot = run % 12; p.scaleType = run % 11; p.scaleCustom = (int)(u(rng) * 4095);
@@ -757,7 +757,7 @@ static std::vector<MIn> midiPhrase(double t0, const std::vector<int>& pitches, d
 // Runs the engine with MIDI input (and optional audio). feedback: the engine's own output
 // is sent back to its input one block later (a MIDI loop).
 static Capture runMidi(Engine& e, std::vector<MIn> in, double seconds, bool feedback = false,
-                       const std::vector<float>* audio = nullptr, bool countAllocs = false) {
+                       const std::vector<float>* audio = nullptr, bool countAllocs = false, double hostBpm = 0.0) {
     std::sort(in.begin(), in.end(), [](const MIn& a, const MIn& b) { return a.t < b.t; });
     Capture cap;
     const int B = 256;
@@ -776,7 +776,9 @@ static Capture runMidi(Engine& e, std::vector<MIn> in, double seconds, bool feed
         cap.base = pos;
         const float* a = audio && pos + B <= (int64_t)audio->size() ? audio->data() + pos : zeros.data();
         if (countAllocs) g_countAllocs = true;
-        e.process(a, B, Transport{}, cap);
+        Transport tr;
+        if (hostBpm > 0.0) { tr.valid = true; tr.playing = true; tr.bpm = hostBpm; tr.ppqAtBlockStart = (double)pos / SR * hostBpm / 60.0; }
+        e.process(a, B, tr, cap);
         g_countAllocs = false;
         if (feedback) loop.assign(cap.ev.begin() + (long)before, cap.ev.end());
     }
@@ -1508,6 +1510,86 @@ static void testPolyphonyV9() {
     }
 }
 
+// v0.11: answers on the song's grid (Auto picks the subdivision; Humanize keeps them alive)
+static void testQuantizeV11() {
+    std::printf("[v0.11 on the song's grid]\n");
+    const double bpm = 120.0, beat = 60.0 / bpm;
+    // your phrase: given positions (in beats), notes ending just before the next
+    auto phrase = [&](double startBeat, const std::vector<double>& beats, const std::vector<int>& pitches) {
+        std::vector<MIn> in;
+        for (size_t i = 0; i < beats.size(); ++i) {
+            const double on = (startBeat + beats[i]) * beat;
+            const double next = i + 1 < beats.size() ? (startBeat + beats[i + 1]) * beat : on + 0.4;
+            in.push_back({on, true, 1, pitches[i % pitches.size()], 90});
+            in.push_back({std::max(on + 0.05, next - 0.03), false, 1, pitches[i % pitches.size()], 0});
+        }
+        return in;
+    };
+    // the answers' onsets, in beats
+    auto onsets = [&](const Capture& c) {
+        std::vector<double> b;
+        for (auto& m : c.ev) if (m.on && m.ch == 2) b.push_back((double)m.t / SR / beat);
+        return b;
+    };
+    auto dist = [](double x, double div) { const double r = x / div; return std::fabs(r - std::round(r)) * div; };
+    auto run = [&](int grid, float humanize, const std::vector<double>& rhythm, int phrases) {
+        Params p; p.source = 1; p.channel = 2; p.patience = 0.35f; p.interruption = 0.f; p.groove = 0.f;
+        p.grid = grid; p.humanize = humanize; p.randomness = 0.2f;
+        Engine e = makeEngine(p);
+        std::vector<MIn> in;
+        const std::vector<int> pitches = {60, 62, 64, 67, 65, 64, 62, 60};
+        for (int k = 0; k < phrases; ++k) {
+            auto ph = phrase(8.0 * k + 1.0, rhythm, pitches);
+            in.insert(in.end(), ph.begin(), ph.end());
+        }
+        auto cap = runMidi(e, in, 8.0 * beat * phrases + 4.0, false, nullptr, false, bpm);
+        struct R { std::vector<double> on; float tri, swing; } r{onsets(cap), e.learntTriplets(), e.learntSwing()};
+        return r;
+    };
+    const std::vector<double> eighths = {0, 0.5, 1, 1.5, 2, 2.5, 3};
+    const std::vector<double> triplets = {0, 1.0 / 3, 2.0 / 3, 1, 4.0 / 3, 5.0 / 3, 2, 7.0 / 3};
+    const std::vector<double> swung = {0, 0.62, 1, 1.62, 2, 2.62, 3};
+    {   // a fixed grid: every answer on an eighth
+        auto r = run(2, 0.f, eighths, 6);
+        double worst = 0; for (double x : r.on) worst = std::max(worst, dist(x, 0.5));
+        std::printf("  1/8 grid: %zu notes, furthest %.3f beats from an eighth\n", r.on.size(), worst);
+        CHECK(r.on.size() >= 10 && worst < 0.003, "1/8 grid: %zu notes, worst %.4f", r.on.size(), worst);
+    }
+    {   // Auto, straight eighths: on eighths (or quarters), no triplets
+        auto r = run(4, 0.f, eighths, 6);
+        int onE = 0; for (double x : r.on) onE += dist(x, 0.5) < 0.003;
+        if (std::getenv("LPFD_Q_DEBUG")) { for (double x : r.on) std::printf(" %.3f", x); std::printf("\n"); }
+        std::printf("  Auto, you play eighths: %d/%zu answers on eighths, triplet feel %.2f\n", onE, r.on.size(), r.tri);
+        CHECK(r.on.size() >= 10 && onE * 10 >= (int)r.on.size() * 9 && r.tri < 0.3f, "Auto eighths: %d/%zu, tri %.2f", onE, r.on.size(), r.tri);
+    }
+    {   // Auto, triplets: it hears them and answers in triplets
+        auto r = run(4, 0.f, triplets, 6);
+        int onT = 0, onGrid = 0;
+        for (double x : r.on) { onT += dist(x, 1.0 / 3.0) < 0.003 && dist(x, 1.0) > 0.003; onGrid += dist(x, 1.0 / 6.0) < 0.003 || dist(x, 0.25) < 0.003; }
+        std::printf("  Auto, you play triplets: triplet feel %.2f, %d/%zu answers on triplets, %d on a grid\n", r.tri, onT, r.on.size(), onGrid);
+        CHECK(r.tri > 0.6f && onT * 3 >= (int)r.on.size() && onGrid == (int)r.on.size(), "Auto triplets: tri %.2f, %d/%zu", r.tri, onT, r.on.size());
+    }
+    {   // your swing: its off-beat eighths come late like yours
+        auto r = run(2, 0.f, swung, 6);
+        double lateSum = 0; int off = 0;
+        for (double x : r.on) { const double fr = x - std::floor(x); if (fr > 0.4 && fr < 0.75) { lateSum += fr - 0.5; ++off; } }
+        std::printf("  swing: yours %.2f beats late, its off-beats %.2f late (%d of them)\n", r.swing, off ? lateSum / off : 0.0, off);
+        CHECK(std::fabs(r.swing - 0.12f) < 0.03f && off > 0 && std::fabs(lateSum / off - 0.12) < 0.03, "swing: %.2f / %.2f", r.swing, off ? lateSum / off : 0.0);
+    }
+    {   // Humanize: near the grid, never on it to the sample, and later on off-beats than on beats
+        auto r = run(2, 1.f, eighths, 8);
+        double devOn = 0, devOff = 0, worst = 0; int nOn = 0, nOff = 0;
+        for (double x : r.on) {
+            const double q = std::round(x * 2.0) / 2.0, d = x - q;
+            worst = std::max(worst, std::fabs(d));
+            if (q - std::floor(q) < 0.25) { devOn += d; ++nOn; } else { devOff += d; ++nOff; }
+        }
+        devOn /= std::max(1, nOn); devOff /= std::max(1, nOff);
+        std::printf("  Humanize at 100 %%: within %.3f beats of the grid; on beats %+.3f, off-beats %+.3f\n", worst, devOn, devOff);
+        CHECK(worst < 0.06 && worst > 0.002 && devOff > devOn, "humanize: worst %.3f, on %.3f off %.3f", worst, devOn, devOff);
+    }
+}
+
 static void testListeningV8() {
     std::printf("[v0.8 listening: notes ringing under the next, sung legato]\n");
     {
@@ -1723,6 +1805,7 @@ int main() {
     testListeningV8();
     testHeldChordsV81();
     testPolyphonyV9();
+    testQuantizeV11();
     testPhrasesV8();
     testEchoV8();
     testNoAllocAndFuzz();

@@ -55,6 +55,8 @@ DisplaySettings::DisplaySettings() {
     reduceMotion = file->getBoolValue("reduceMotion", false);
     shapes = file->getBoolValue("shapes", true);
     welcomeDone = file->getBoolValue("welcomeDone", false);
+    expert = file->getBoolValue("expert", false);
+    openCats = file->getIntValue("openCats", 1);
     host = juce::jlimit(0, 2, file->getIntValue("host", 0));
 }
 
@@ -66,6 +68,8 @@ void DisplaySettings::save() {
     file->setValue("reduceMotion", reduceMotion);
     file->setValue("shapes", shapes);
     file->setValue("welcomeDone", welcomeDone);
+    file->setValue("expert", expert);
+    file->setValue("openCats", openCats);
     file->setValue("host", host);
     file->saveIfNeeded();
     sendChangeMessage();

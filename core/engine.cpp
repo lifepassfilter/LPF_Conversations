@@ -38,6 +38,7 @@ void Engine::reset() {
     velLo_ = velHi_ = -1.f;
     midiBendSemis_ = 0.f; bendSmooth_ = 0.f; lastBendOut_ = 8192;
     lastAttackDb_ = -120.f;
+    feelOffset_ = feelSwing_ = feelTriplets_ = 0.f; feelCount_ = 0;
     glideUntil_ = -1; polyHeard_ = 1.f; lastStrike_ = 0; earChordN_ = 0; earStartShown_ = -1; lastChordN_ = 0; lastChordAt_ = -1;
     selfStart_ = false;
     pulse_.reset();
@@ -58,7 +59,7 @@ void Engine::setParams(const Params& p) {
     p_.rangeLow = std::clamp(p_.rangeLow, 0, 127);
     p_.rangeHigh = std::clamp(p_.rangeHigh, 0, 127);
     p_.channel = std::clamp(p_.channel, 1, 16);
-    p_.grid = std::clamp(p_.grid, 0, 3);
+    p_.grid = std::clamp(p_.grid, 0, 4);
     p_.randomness = std::clamp(p_.randomness, 0.f, 1.f);
     p_.humanize = std::clamp(p_.humanize, 0.f, 1.f);
     p_.source = std::clamp(p_.source, 0, 2);
@@ -485,10 +486,140 @@ int Engine::generate(int n, GenNote* out, int cap) {
 int64_t Engine::snapToGrid(int64_t t, const Transport& tr, int64_t blockStart) const {
     if (p_.grid == 0 || !tr.valid || !tr.playing || tr.bpm <= 0.0) return t;
     const double spb = sr_ * 60.0 / tr.bpm;
-    const double step = p_.grid == 1 ? 1.0 : (p_.grid == 2 ? 0.5 : 0.25);
+    const double step = p_.grid == 1 ? 1.0 : (p_.grid == 2 ? 0.5 : 0.25);   // (Auto: quantize() places the notes)
     const double ppq = tr.ppqAtBlockStart + (double)(t - blockStart) / spb;
     const double next = std::ceil(ppq / step - 1e-6) * step;
     return blockStart + (int64_t)std::llround((next - tr.ppqAtBlockStart) * spb);
+}
+
+void Engine::learnFeel(int64_t time, const Transport& tr, int64_t blockStart) {
+    if (!tr.valid || !tr.playing || tr.bpm <= 0.0) return;
+    const double spb = sr_ * 60.0 / tr.bpm;
+    const double ppq = tr.ppqAtBlockStart + (double)(time - blockStart) / spb;
+    const double fr = ppq - std::floor(ppq);
+    // nearest sixteenth and nearest triplet eighth/sixteenth: which grid you are on
+    const double e16 = fr * 4.0 - std::round(fr * 4.0), e6 = fr * 6.0 - std::round(fr * 6.0);
+    const float d16 = (float)std::fabs(e16 / 4.0), d6 = (float)std::fabs(e6 / 6.0);
+    if (d16 > 0.1f && d6 > 0.1f) return;                     // far from any grid: not a timing cue
+    const float a = feelCount_ < 20 ? 1.f / (float)(feelCount_ + 1) : 0.05f;
+    ++feelCount_;
+    // triplets only when they clearly fit better than sixteenths (both fit the beat and its half)
+    const double near8 = std::fabs(fr - 0.5), near0 = std::min(fr, 1.0 - fr);
+    if (near0 > 0.06 && near8 > 0.06) feelTriplets_ += a * ((d6 < 0.5f * d16 ? 1.f : 0.f) - feelTriplets_);
+    // swing: an off-beat eighth played late (between the straight eighth and the triplet)
+    if (fr > 0.44 && fr < 0.72) feelSwing_ += a * ((float)std::max(0.0, fr - 0.5) - feelSwing_);
+    // ahead or behind: the signed distance to the nearest sixteenth, on notes that sit near one
+    else if (d16 < 0.06f) feelOffset_ += a * ((float)(e16 / 4.0) - feelOffset_);
+}
+
+void Engine::quantize(GenNote* notes, int k, int64_t t, const Transport& tr, int64_t blockStart) {
+    if (p_.grid == 0 || k <= 0 || !tr.valid || !tr.playing || tr.bpm <= 0.0) return;
+    const double spb = sr_ * 60.0 / tr.bpm, bps = tr.bpm / 60.0;
+    const double ppqT = tr.ppqAtBlockStart + (double)(t - blockStart) / spb;   // the answer's start
+    // the divisions it may use (in beats), and what each costs: the simpler, the likelier
+    double divs[5];
+    float cost[5];
+    int nd = 0;
+    if (p_.grid == 4) {
+        const float tri = std::clamp(feelTriplets_, 0.f, 1.f);
+        const double d[5] = {1.0, 0.5, 0.25, 1.0 / 3.0, 1.0 / 6.0};
+        const float c[5] = {0.f, 0.012f, 0.03f, 0.04f - 0.03f * tri, 0.07f - 0.045f * tri};
+        for (int i = 0; i < 5; ++i) { divs[nd] = d[i]; cost[nd] = c[i]; ++nd; }
+    } else {
+        divs[0] = p_.grid == 1 ? 1.0 : (p_.grid == 2 ? 0.5 : 0.25);
+        cost[0] = 0.f; nd = 1;
+    }
+    // where each note falls, in beats from the bar line before the answer
+    double pos[kMaxAnswer];
+    for (int i = 0; i < k; ++i) pos[i] = ppqT + notes[i].time * bps;
+    double q[kMaxAnswer], dv[kMaxAnswer];
+    // beat by beat, the division whose points are closest to its notes (two melody notes never
+    // on one point). The phrase may also start a little later (up to a beat) if that puts it
+    // on simpler points: its own timing is free, only its rhythm matters.
+    auto place = [&](double sh, bool write) {
+        double total = 0.0;
+        int i = 0;
+        while (i < k) {
+            const double beat = std::floor(pos[i] + sh + 1e-9);
+            int j = i;
+            while (j < k && pos[j] + sh < beat + 1.0 - 1e-9) ++j;    // notes [i, j) start in this beat
+            int best = 0; double bestCost = 1e9;
+            for (int d = 0; d < nd; ++d) {
+                double c = cost[d], last = -1e9;
+                for (int m = i; m < j; ++m) {
+                    const double x = pos[m] + sh, p = beat + std::round((x - beat) / divs[d]) * divs[d];
+                    c += std::fabs(p - x);
+                    if (!notes[m].harmony) {
+                        if (p <= last + 1e-9) c += 0.5;
+                        last = p;
+                    }
+                    if (m == 0 && p < ppqT - 1e-9) c += 1.0;            // never before now
+                }
+                if (c < bestCost) { bestCost = c; best = d; }
+            }
+            total += bestCost;
+            if (write)
+                for (int m = i; m < j; ++m) { q[m] = beat + std::round((pos[m] + sh - beat) / divs[best]) * divs[best]; dv[m] = divs[best]; }
+            i = j;
+        }
+        return total + 0.03 * sh;   // (sooner is better)
+    };
+    double bestSh = 0.0, bestTotal = 1e18;
+    for (int s24 = 0; s24 < 24; ++s24) {
+        const double tot = place(s24 / 24.0, false);
+        if (tot < bestTotal - 1e-9) { bestTotal = tot; bestSh = s24 / 24.0; }
+    }
+    place(bestSh, true);
+    for (int m = 0; m < k; ++m) pos[m] += bestSh;   // (the moves below are measured from here)
+    // a melody note never lands with or before the one before it (it moves to the next point
+    // of the finest grid); chord notes keep their place against the melody note they sound
+    // with (a strum or an arpeggio stays one)
+    double lastMel = -1e9;
+    for (int m = 0; m < k; ++m) {
+        if (notes[m].harmony) continue;
+        while (q[m] <= lastMel + 1e-9) q[m] += dv[m];
+        lastMel = q[m];
+    }
+    for (int m = 0; m < k; ++m) {
+        if (!notes[m].harmony) continue;
+        int near = -1;
+        for (int n2 = 0; n2 < k; ++n2)
+            if (!notes[n2].harmony && (near < 0 || std::fabs(pos[n2] - pos[m]) < std::fabs(pos[near] - pos[m]))) near = n2;
+        if (near >= 0 && std::fabs(pos[near] - pos[m]) < 0.2) q[m] = q[near] + (pos[m] - pos[near]);
+    }
+    // it never starts before now: everything moves to the first grid point after the trigger
+    const double shift = (q[0] < ppqT - 1e-9) ? std::ceil(ppqT - q[0] - 1e-9) : 0.0;   // (whole beats: the grid stays the grid)
+    const double moved = bestSh;
+    // its feel: your swing on off-beat eighths, then, with Humanize, a little behind on
+    // off-beats, a touch ahead on strong beats, and your own lean; a slow drift, not a jitter
+    const float h = p_.humanize;
+    const double swing = std::clamp((double)feelSwing_, 0.0, 1.0 / 6.0);
+    double drift = 0.0;
+    for (int m = 0; m < k; ++m) {
+        double p = q[m] + shift;
+        const double fr = p - std::floor(p);
+        const bool offEighth = std::fabs(fr - 0.5) < 1e-6, onBeat = fr < 1e-6;
+        if (offEighth) p += swing;
+        if (h > 0.f) {
+            if (!notes[m].harmony) drift = 0.7 * drift + 0.3 * rndSigned() * 0.02;
+            double lean = 0.6 * feelOffset_ + drift;
+            if (offEighth || std::fabs(fr - 0.25) < 1e-6 || std::fabs(fr - 0.75) < 1e-6) lean += 0.018;
+            else if (onBeat) lean -= 0.006;
+            p += h * lean;
+        }
+        const double dt = (p - (pos[m] - moved)) / bps;   // seconds moved
+        notes[m].time = std::max(0.f, (float)(notes[m].time + dt));
+        // a melody note shortened so that it ends before the next one starts (legato kept)
+    }
+    for (int m = 0; m < k; ++m) {
+        if (notes[m].harmony) continue;
+        for (int n2 = m + 1; n2 < k; ++n2)
+            if (!notes[n2].harmony) {
+                const float gap = notes[n2].time - notes[m].time;
+                if (gap > 0.f && notes[m].dur > gap + 0.03f) notes[m].dur = gap + 0.015f;
+                break;
+            }
+    }
 }
 
 void Engine::schedule(int64_t t, uint32_t id, int pitch, int vel, bool on, bool tied, int64_t onTime, int64_t plannedOff) {
@@ -1201,6 +1332,7 @@ void Engine::trigger(int64_t t, const Transport& tr, int64_t blockStart, int rea
                 return;
             }
     };
+    if (!groove) quantize(notes, k, t, tr, blockStart);   // the song's grid, when it is not your own
     bool anyGlide = false;
     for (int i = 0; i < k && freeSlots >= 2;) {
         // a glide group: notes reached by sliding, within the synth's bend range, are one held note
@@ -1212,7 +1344,6 @@ void Engine::trigger(int64_t t, const Transport& tr, int64_t blockStart, int rea
         uint32_t id = nextId_++;
         if (id == 0) id = nextId_++;
         int64_t on = t + (int64_t)(notes[i].time * sr_);
-        if (!groove) on = snapToGrid(on, tr, blockStart);           // the host grid, when it is not your own
         const int64_t endT = t + (int64_t)((notes[j].time + notes[j].dur) * sr_) + (on - t - (int64_t)(notes[i].time * sr_));
         int64_t off = std::max(on + 1, endT);
         if (!notes[i].harmony && (anyGlide || j > i)) scheduleBend(on - 1, 8192);   // start straight
@@ -1303,6 +1434,7 @@ void Engine::onHeard(const HeardEvent& e, const Transport& tr, int64_t blockStar
     }
     if (!e.midi && e.type == HeardEvent::End && selfStart_) { selfStart_ = false; return; }
     if (!e.midi && e.type == HeardEvent::Start) selfStart_ = false;
+    if (e.type == HeardEvent::Start && !e.legato) learnFeel(e.time, tr, blockStart);
     // MIDI notes go to the timeline one by one in onMidi (chords, legato)
     if (!e.midi && e.type == HeardEvent::End) {
         timelinePush(e.time, TimelineEvent::PlayerOff, (int)std::lround(e.pitch), 0);

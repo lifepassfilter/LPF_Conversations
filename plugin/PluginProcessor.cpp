@@ -29,7 +29,7 @@ juce::AudioProcessorValueTreeState::ParameterLayout DialogueProcessor::createLay
         ParameterID{"gate", 1}, u8("Threshold"), NormalisableRange<float>(-80.f, -20.f, 0.5f), -55.f,
         AudioParameterFloatAttributes().withLabel("dB")));
     p.push_back(std::make_unique<AudioParameterChoice>(
-        ParameterID{"grid", 1}, u8("Grid"), StringArray{"Free", "1/4", "1/8", "1/16"}, 0));
+        ParameterID{"grid", 1}, u8("Grid"), StringArray{"Free", "1/4", "1/8", "1/16", "Auto"}, 0));
     p.push_back(std::make_unique<AudioParameterInt>(ParameterID{"channel", 1}, u8("Output channel"), 1, 16, 1));
     p.push_back(std::make_unique<AudioParameterBool>(ParameterID{"freeze", 1}, u8("Freeze memory"), false));
     p.push_back(std::make_unique<AudioParameterBool>(ParameterID{"respond", 1}, u8("Answer"), true));

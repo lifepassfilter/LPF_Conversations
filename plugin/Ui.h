@@ -28,6 +28,8 @@ public:
     bool reduceMotion = false;
     bool shapes = true;           // shapes in addition to colours
     bool welcomeDone = false;
+    bool expert = false;          // right panel: Simple or Expert
+    int openCats = 1;             // Expert: which categories are open (bits)
     int host = 0;                 // routing tab
     void save();
 
@@ -59,6 +61,15 @@ public:
     void drawLinearSlider(juce::Graphics&, int, int, int, int, float, float, float,
                           juce::Slider::SliderStyle, juce::Slider&) override;
     int getSliderThumbRadius(juce::Slider&) override { return 10; }
+    // the chips' small menus: the panel's colours and a hard frame, no glass
+    void drawCallOutBoxBackground(juce::CallOutBox&, juce::Graphics& g, const juce::Path& path, juce::Image&) override {
+        g.setColour(p_.bg);
+        g.fillPath(path);
+        g.setColour(p_.fg);
+        g.strokePath(path, juce::PathStrokeType(2.f));
+    }
+    int getCallOutBoxBorderSize(const juce::CallOutBox&) override { return 14; }
+    float getCallOutBoxCornerSize(const juce::CallOutBox&) override { return 0.f; }
     void drawButtonBackground(juce::Graphics&, juce::Button&, const juce::Colour&, bool, bool) override;
     void drawButtonText(juce::Graphics&, juce::TextButton&, bool, bool) override;
     void drawToggleButton(juce::Graphics&, juce::ToggleButton&, bool, bool) override;
@@ -82,6 +93,7 @@ public:
         setWantsKeyboardFocus(true);
         setSliderSnapsToMousePosition(false);
         setMouseDragSensitivity(300);
+        setScrollWheelEnabled(false);   // the wheel scrolls the panel, it never moves a slider
     }
     double defaultValue = 0.0;
     bool keyPressed(const juce::KeyPress& k) override;
